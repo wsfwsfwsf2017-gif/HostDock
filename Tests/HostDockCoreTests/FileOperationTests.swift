@@ -39,7 +39,8 @@ import Testing
     await #expect(throws: HostDockError.self) { try await FileOperations.remove([FileEntry(path: "/", kind: .directory)], in: store) }
 }
 
-@Test func rsaPEMAndEncryptedOpenSSHUseExistingImporterWithoutPersistingSecrets() throws {
+@Test(arguments: [16, 32])
+func rsaPEMAndEncryptedOpenSSHUseExistingImporterWithoutPersistingSecrets(rounds: Int) throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("hostdock-rsa-\(UUID())")
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
     defer { try? FileManager.default.removeItem(at: root) }
@@ -47,7 +48,7 @@ import Testing
         let path = root.appendingPathComponent(name).path
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-keygen")
-        process.arguments = ["-q", "-t", "rsa", "-b", "2048", "-m", format, "-N", phrase, "-f", path]
+        process.arguments = ["-q", "-t", "rsa", "-b", "2048", "-a", String(rounds), "-m", format, "-N", phrase, "-f", path]
         process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice
         try process.run(); process.waitUntilExit()
         #expect(process.terminationStatus == 0)

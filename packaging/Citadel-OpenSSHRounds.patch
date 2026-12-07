@@ -1,0 +1,9 @@
+--- a/Sources/Citadel/OpenSSHKey.swift
++++ b/Sources/Citadel/OpenSSHKey.swift
+@@ -444,5 +444,5 @@
+                 let salt = options.readSSHBuffer(),
+                 let rounds: UInt32 = options.readInteger(),
+-                rounds < 32
++                (1...32).contains(rounds)
+             else {
+                 throw InvalidOpenSSHKey.invalidOrUnsupportedBCryptConfig

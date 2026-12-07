@@ -111,15 +111,19 @@ print('Citadel TTY macOS 14 可用性补丁已就绪')
 # 保留登录超时，但等待用户核对主机指纹期间暂停；失败时关闭未返回的通道。
 import subprocess
 checkout = root / '.build/checkouts/Citadel'
-patch = root / 'packaging/Citadel-LoginDeadline.patch'
-probe = subprocess.run(['git', 'apply', '--reverse', '--check', str(patch)], cwd=checkout, capture_output=True)
-if probe.returncode != 0:
+for name, relative_source in [
+    ('LoginDeadline', 'Sources/Citadel/ClientSession.swift'),
+    ('OpenSSHRounds', 'Sources/Citadel/OpenSSHKey.swift'),
+]:
+    patch = root / f'packaging/Citadel-{name}.patch'
+    probe = subprocess.run(['git', 'apply', '--reverse', '--check', str(patch)], cwd=checkout, capture_output=True)
+    if probe.returncode == 0:
+        continue
     subprocess.run(['git', 'apply', '--check', str(patch)], cwd=checkout, check=True)
-    session = checkout / 'Sources/Citadel/ClientSession.swift'
-    mode = session.stat().st_mode
+    target = checkout / relative_source
+    mode = target.stat().st_mode
     try:
-        session.chmod(mode | stat.S_IWUSR)
+        target.chmod(mode | stat.S_IWUSR)
         subprocess.run(['git', 'apply', str(patch)], cwd=checkout, check=True)
     finally:
-        session.chmod(mode)
-print('Citadel 主机指纹确认与登录超时补丁已就绪')
+        target.chmod(mode)

@@ -63,3 +63,7 @@ with (destination / 'README.md').open('a') as output:
 shutil.copyfile(root / 'packaging/Citadel-LoginDeadline.patch', destination / 'citadel/HostDock-LoginDeadline.patch')
 with (destination / 'README.md').open('a') as output:
     output.write('\n## HostDock 登录超时修正\n\n等待用户确认主机指纹时暂停登录计时，确认后恢复超时；失败时关闭连接。见 [补丁](citadel/HostDock-LoginDeadline.patch)。\n')
+
+shutil.copyfile(root / 'packaging/Citadel-OpenSSHRounds.patch', destination / 'citadel/HostDock-OpenSSHRounds.patch')
+with (destination / 'README.md').open('a') as output:
+    output.write('\nOpenSSH 加密私钥支持 1 至 32 轮 bcrypt。见 [补丁](citadel/HostDock-OpenSSHRounds.patch)。\n')
