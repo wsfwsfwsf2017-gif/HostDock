@@ -25,8 +25,14 @@ struct ConnectionEndpoint: Codable, Hashable, Sendable {
 }
 
 enum AuthenticationKind: String, Codable, CaseIterable, Sendable {
-    case password, rsaKey
-    var title: String { self == .password ? "密码" : "RSA 私钥" }
+    case password, rsaKey, ed25519Key
+    var title: String {
+        switch self {
+        case .password: return "密码"
+        case .rsaKey: return "RSA 私钥"
+        case .ed25519Key: return "Ed25519 私钥"
+        }
+    }
 }
 
 enum ConnectionMode: String, Codable, CaseIterable, Sendable {
@@ -100,10 +106,15 @@ struct ConnectionProfile: Identifiable, Codable, Hashable, Sendable {
     var credentialAccount: String {
         let hash = SHA256.hash(data: Data(endpoint.identity.utf8)).map { String(format: "%02x", $0) }.joined()
         let base = "\(id.uuidString):\(hash)"
-        guard authenticationKind == .rsaKey else { return base }
+        guard authenticationKind != .password else { return base }
         let path = ((privateKeyPath ?? "") as NSString).expandingTildeInPath
         let key = SHA256.hash(data: Data(path.utf8)).map { String(format: "%02x", $0) }.joined()
-        return base + ":rsa:" + key
+        return base + (authenticationKind == .rsaKey ? ":rsa:" : ":ed25519:") + key
+    }
+
+    func privateKeyAuthentication(passphrase: String?) -> SSHAuthentication {
+        let path = privateKeyPath ?? ""
+        return authenticationKind == .ed25519Key ? .ed25519Key(path: path, passphrase: passphrase) : .rsaKey(path: path, passphrase: passphrase)
     }
 
     func validated() throws -> Self {
@@ -122,9 +133,9 @@ struct ConnectionProfile: Identifiable, Codable, Hashable, Sendable {
         if result.name.isEmpty { result.name = result.displayAddress }
         result.localStartDirectory = try Self.validateDirectory(localStartDirectory)
         result.remoteStartDirectory = try Self.validateDirectory(remoteStartDirectory)
-        if authenticationKind == .rsaKey {
+        if authenticationKind != .password {
             guard let path = privateKeyPath, path.hasPrefix("/") || path.hasPrefix("~/"), !path.contains("\0") else {
-                throw HostDockError("请选择有效的 RSA 私钥文件。")
+                throw HostDockError("请选择有效的私钥文件。")
             }
         }
         return result
@@ -190,6 +201,7 @@ struct ConnectionFormDraft {
     mutating func changeMode(to mode: ConnectionMode, secret: inout String) {
         guard mode != profile.connectionMode else { return }
         if port == String(profile.connectionMode.defaultPort) { port = String(mode.defaultPort) }
+        if profile.connectionMode == .direct && profile.authenticationKind != .password { profile.privateKeyPath = nil }
         profile.connectionMode = mode
         if mode == .jumpServer && jumpServer.targetUsername.isEmpty { jumpServer.targetUsername = "ssta" }
         if gatewayAddress.isEmpty { gatewayAddress = profile.endpoint.host }
@@ -214,6 +226,20 @@ struct ConnectionFormDraft {
     }
     func validated() throws -> ConnectionProfile { try resolved().validated() }
 
+    mutating func selectDirectKey(_ url: URL?, secret: inout String) throws {
+        if let url {
+            guard url.pathExtension.lowercased() != "pub" else { throw HostDockError("选择的是公钥，请选择对应的私钥文件。") }
+            let info = try SSHPrivateKeyInfo.inspect(path: url.path)
+            profile.authenticationKind = info.kind == .rsa ? .rsaKey : .ed25519Key
+            profile.keyRequiresPassphrase = info.requiresPassphrase
+        } else {
+            profile.authenticationKind = .password
+            profile.keyRequiresPassphrase = false
+        }
+        profile.privateKeyPath = url?.path
+        secret = ""
+    }
+
     mutating func useAccess(_ access: JumpServerAccessProfile) {
         jumpServer.accessProfileID = access.id; jumpServer.username = access.username; jumpServer.portalURL = access.portalURL
         profile.jumpServer = jumpServer; profile.authenticationKind = .rsaKey
@@ -231,11 +257,12 @@ struct RecentConnection: Identifiable, Codable, Equatable, Sendable {
     var jumpServer: JumpServerConfiguration?
     var authenticationKind: AuthenticationKind?
     var privateKeyPath: String?
+    var keyRequiresPassphrase: Bool?
     var id: String { endpoint.identity }
 
     func draft() -> ConnectionProfile {
         ConnectionProfile(name: name, endpoint: endpoint, authenticationKind: authenticationKind ?? .password,
-                          privateKeyPath: privateKeyPath, connectionMode: connectionMode ?? .direct, jumpServer: jumpServer)
+                          privateKeyPath: privateKeyPath, keyRequiresPassphrase: keyRequiresPassphrase ?? false, connectionMode: connectionMode ?? .direct, jumpServer: jumpServer)
     }
 }
 
@@ -413,7 +440,7 @@ final class ConnectionCatalog: ObservableObject {
         next.recent.removeAll { $0.endpoint == endpoint }
         next.recent.insert(RecentConnection(name: profile.name, endpoint: endpoint, lastConnected: date,
             connectionMode: profile.connectionMode, jumpServer: profile.jumpServer,
-            authenticationKind: profile.authenticationKind, privateKeyPath: profile.privateKeyPath), at: 0)
+            authenticationKind: profile.authenticationKind, privateKeyPath: profile.privateKeyPath, keyRequiresPassphrase: profile.keyRequiresPassphrase), at: 0)
         next.recent = Array(next.recent.sorted { $0.lastConnected > $1.lastConnected }.prefix(20))
         try commit(next)
     }

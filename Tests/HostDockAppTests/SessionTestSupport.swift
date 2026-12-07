@@ -114,7 +114,7 @@ actor FakeSessionConnection: SessionConnection {
         connects += 1
         usernames.append(username)
         endpoints.append(ConnectionEndpoint(host: host, port: port, username: username))
-        switch authentication { case .password(let value): authenticationSecrets.append(value); case .rsaKey(_, let phrase): authenticationSecrets.append(phrase) }
+        switch authentication { case .password(let value): authenticationSecrets.append(value); case .rsaKey(_, let phrase), .ed25519Key(_, let phrase): authenticationSecrets.append(phrase) }
         if let failure { throw failure }
         if requiresTrust {
             let accepted = await verifyHostKey(HostKeyChallenge(host: host, port: port, algorithm: "test-only",

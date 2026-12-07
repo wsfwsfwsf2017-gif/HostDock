@@ -52,7 +52,7 @@ struct JumpServerAccessPicker: View {
                 needsUnlock = false; keyError = nil
                 guard let current = access else { return }
                 do {
-                    let info = try await Task.detached { try RSAKeyInfo.inspect(path: current.privateKeyPath) }.value
+                    let info = try await Task.detached { try SSHPrivateKeyInfo.inspect(path: current.privateKeyPath, rsaOnly: true) }.value
                     try Task.checkCancellation()
                     guard access?.authenticationIdentity == current.authenticationIdentity else { return }
                     access?.keyRequiresPassphrase = info.requiresPassphrase
@@ -180,7 +180,7 @@ struct JumpServerAccessEditor: View {
                 guard !access.privateKeyPath.isEmpty else { return }
                 let path = access.privateKeyPath
                 do {
-                    let info = try await Task.detached { try RSAKeyInfo.inspect(path: path) }.value
+                    let info = try await Task.detached { try SSHPrivateKeyInfo.inspect(path: path, rsaOnly: true) }.value
                     try Task.checkCancellation()
                     guard access.privateKeyPath == path else { return }
                     encrypted = info.requiresPassphrase; access.keyRequiresPassphrase = info.requiresPassphrase

@@ -1,5 +1,5 @@
 import Foundation
-import HostDockCore
+@testable import HostDockCore
 import Testing
 @testable import HostDock
 
@@ -150,4 +150,38 @@ private func jumpProfile() -> ConnectionProfile {
     #expect(try await credentials.read(account: original.credentialAccount) == "synthetic-old")
     #expect(try await credentials.read(account: edited.validated().credentialAccount) == nil)
     await app.shutdown()
+}
+
+@Test(arguments: ["", "fixture-passphrase"])
+func directKeySelectionValidatesBeforeReplacingCredentials(phrase: String) throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let key = directory.appendingPathComponent("test-key")
+    let generator = Process()
+    generator.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-keygen")
+    generator.arguments = ["-q", "-t", "ed25519", "-a", "16", "-N", phrase, "-f", key.path]
+    try generator.run(); generator.waitUntilExit()
+    try #require(generator.terminationStatus == 0)
+
+    var draft = ConnectionFormDraft(sampleProfile())
+    let originalAccount = draft.profile.credentialAccount
+    var secret = "fixture-password"
+    try draft.selectDirectKey(key, secret: &secret)
+    #expect(secret.isEmpty && draft.profile.authenticationKind == .ed25519Key)
+    #expect(draft.profile.privateKeyPath == key.path && draft.profile.keyRequiresPassphrase == !phrase.isEmpty)
+    #expect(draft.profile.credentialAccount != originalAccount)
+    if !phrase.isEmpty {
+        #expect(throws: SSHConnectionFailure.keyPassphrase) { try draft.profile.privateKeyAuthentication(passphrase: nil).method(username: "test") }
+        #expect(throws: SSHConnectionFailure.keyPassphrase) { try draft.profile.privateKeyAuthentication(passphrase: "wrong").method(username: "test") }
+    }
+    _ = try draft.profile.privateKeyAuthentication(passphrase: phrase.isEmpty ? nil : phrase).method(username: "test")
+    let previous = draft.profile
+    secret = phrase
+    #expect(throws: (any Error).self) { try draft.selectDirectKey(key.appendingPathExtension("pub"), secret: &secret) }
+    #expect(draft.profile == previous && secret == phrase)
+    #expect(throws: SSHConnectionFailure.keyFormat) { try SSHPrivateKeyInfo.inspect(path: key.path, rsaOnly: true) }
+    try draft.selectDirectKey(nil, secret: &secret)
+    #expect(draft.profile.authenticationKind == .password && draft.profile.privateKeyPath == nil)
+    #expect(draft.profile.credentialAccount == originalAccount && !draft.profile.keyRequiresPassphrase && secret.isEmpty)
 }

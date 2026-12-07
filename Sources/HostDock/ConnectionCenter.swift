@@ -255,7 +255,8 @@ private struct ConnectionForm: View {
     @ViewState private var remember: Bool
     @ViewState private var changingAuthentication: Bool
     @ViewState private var error: String?
-    @FocusState private var passwordFocused: Bool
+    private enum SecretField { case password, passphrase }
+    @FocusState private var focusedSecret: SecretField?
 
     init(app: AppModel, profile: ConnectionProfile, session: SessionModel?, showingHelp: Binding<Bool>, edit: (() -> Void)?, remove: (() -> Void)?) {
         self.app = app; self.profile = profile; self.session = session; self.edit = edit; self.remove = remove
@@ -271,7 +272,13 @@ private struct ConnectionForm: View {
     private var busy: Bool { app.pickerBusy || app.shuttingDown }
     private var usesPassword: Bool { draft.profile.authenticationKind == .password }
     private var sharedJump: Bool { draft.profile.connectionMode == .jumpServer && !usesPassword }
-    private var passwordLabel: String { usesPassword ? (draft.profile.connectionMode == .jumpServer ? "堡垒机登录密码" : "连接密码") : "密钥口令" }
+    private var needsKeyPhrase: Bool {
+        !usesPassword && (draft.profile.keyRequiresPassphrase || (session?.profile.privateKeyPath == draft.profile.privateKeyPath && session?.passwordRequired == true))
+    }
+    private var missingDirectSecret: Bool {
+        draft.profile.connectionMode == .direct && (isNew || changingAuthentication) && session?.connected != true
+            && (usesPassword || needsKeyPhrase) && password.isEmpty
+    }
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
@@ -296,21 +303,16 @@ private struct ConnectionForm: View {
                 else {
                     if session?.connected != true && (changingAuthentication || isNew) && !sharedJump {
                         VStack(alignment: .leading, spacing: 10) {
-                            if !usesPassword {
-                                HStack {
-                                    TextField("RSA 私钥路径", text: Binding(get: { draft.profile.privateKeyPath ?? "" }, set: { draft.profile.privateKeyPath = $0 }))
-                                        .textFieldStyle(DockTextFieldStyle()).accessibilityLabel("RSA 私钥路径")
-                                    Button("选择私钥…") { choosePrivateKey() }.buttonStyle(DockButtonStyle())
-                                }
+                            let label = draft.profile.connectionMode == .direct ? "连接密码" : "堡垒机登录密码"
+                            secretField(label, text: Binding(get: { usesPassword ? password : "" }, set: { if usesPassword { password = $0 } }))
+                                .disabled(!usesPassword)
+                            if draft.profile.connectionMode == .direct {
+                                DirectPrivateKeyField(draft: $draft, secret: $password, error: $error)
+                                    .disabled(usesPassword && !password.isEmpty)
                             }
-                            DockFormField(title: passwordLabel) {
-                            SecureField(usesPassword ? "输入密码，验证成功后保存" : "私钥没有口令时留空", text: $password)
-                                .accessibilityLabel(passwordLabel)
-                                .textFieldStyle(.plain).padding(.horizontal, 11).frame(height: 36).background(DockTheme.background, in: RoundedRectangle(cornerRadius: 8))
-                                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(passwordFocused ? DockTheme.accent : DockTheme.border))
-                                .focused($passwordFocused).onSubmit(connect)
-                            }
-                            Toggle(usesPassword ? "记住密码" : "记住密钥口令", isOn: $remember).toggleStyle(.checkbox).font(.system(size: 12)).padding(.leading, 116)
+                            if needsKeyPhrase { secretField("密钥口令", field: .passphrase, text: $password) }
+                            Toggle(usesPassword ? "记住密码" : needsKeyPhrase ? "记住密钥口令" : "记住此连接", isOn: $remember)
+                                .toggleStyle(.checkbox).font(.system(size: 12)).padding(.leading, 116)
                         }.disabled(busy)
                     } else if session?.connected != true && !(changingAuthentication || isNew) {
                         if sharedJump {
@@ -349,20 +351,28 @@ private struct ConnectionForm: View {
                             Button("取消") { session?.cancelConnection() }.buttonStyle(DockButtonStyle())
                         } else {
                             Button(session?.connected == true ? "打开已有会话" : (isNew || changingAuthentication) ? "验证并连接" : "连接服务器", action: connect)
-                                .buttonStyle(DockButtonStyle(prominent: true)).disabled(busy)
+                                .buttonStyle(DockButtonStyle(prominent: true)).disabled(busy || missingDirectSecret)
                             Spacer()
                         }
                     }
                 }.padding(.horizontal, 28).padding(.vertical, 14).frame(maxWidth: 660, alignment: .leading).frame(maxWidth: .infinity)
                     .background(DockTheme.surface).overlay(alignment: .top) { Rectangle().fill(DockTheme.border).frame(height: 1) }
             }
-            .onAppear { if session?.passwordRequired == true { passwordFocused = true } }
-            .onChange(of: session?.passwordRequired) { _, value in if value == true && !sharedJump { changingAuthentication = true; passwordFocused = true } }
-            .onChange(of: draft.profile.privateKeyPath) { _, _ in if !sharedJump { password = ""; draft.profile.keyRequiresPassphrase = false } }
+            .onAppear { if session?.passwordRequired == true { focusedSecret = usesPassword ? .password : .passphrase } }
+            .onChange(of: session?.passwordRequired) { _, value in if value == true && !sharedJump { changingAuthentication = true; focusedSecret = usesPassword ? .password : .passphrase } }
             .onDisappear { password = "" }
     }
+    private func secretField(_ label: String, field: SecretField = .password, text: Binding<String>) -> some View {
+        DockFormField(title: label) {
+            SecureField(label, text: text)
+                .accessibilityLabel(label)
+                .textFieldStyle(.plain).padding(.horizontal, 11).frame(height: 36).background(DockTheme.background, in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(focusedSecret == field ? DockTheme.accent : DockTheme.border))
+                .focused($focusedSecret, equals: field).onSubmit(connect)
+        }
+    }
     private func connect() {
-        guard !busy else { return }
+        guard !busy, !missingDirectSecret else { return }
         error = nil
         defer { password = "" }
         draft.profile.localStartDirectory = localDirectory.isEmpty ? nil : localDirectory
@@ -374,12 +384,45 @@ private struct ConnectionForm: View {
         }
         catch { self.error = error.localizedDescription }
     }
-    private func choosePrivateKey() {
+}
+
+private struct DirectPrivateKeyField: View {
+    @Binding var draft: ConnectionFormDraft
+    @Binding var secret: String
+    @Binding var error: String?
+
+    var body: some View {
+        DockFormField(title: "连接私钥") {
+            HStack(spacing: 8) {
+                if draft.profile.authenticationKind != .password, let path = draft.profile.privateKeyPath {
+                    Text(URL(fileURLWithPath: path).lastPathComponent).lineLimit(1).truncationMode(.middle).help(path)
+                    Button("更换…", action: choose)
+                    Button("移除") { select(nil) }
+                } else {
+                    Button("选择文件…", action: choose)
+                }
+            }.buttonStyle(DockButtonStyle())
+        }
+    }
+
+    private func choose() {
         guard let window = NSApp.keyWindow else { return }
         let panel = NSOpenPanel()
-        panel.canChooseDirectories = false; panel.allowsMultipleSelection = false; panel.showsHiddenFiles = true
-        panel.message = "选择已有的 RSA 私钥；HostDock 不复制或修改原文件。"
-        panel.beginSheetModal(for: window) { if $0 == .OK, let url = panel.url { draft.profile.privateKeyPath = url.path } }
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.showsHiddenFiles = true
+        panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh")
+        panel.message = "选择 RSA 或 Ed25519 私钥文件"
+        panel.beginSheetModal(for: window) { response in
+            if response == .OK, let url = panel.url { select(url) }
+        }
+    }
+
+    private func select(_ url: URL?) {
+        do {
+            try draft.selectDirectKey(url, secret: &secret)
+            error = nil
+        } catch { self.error = error.localizedDescription }
     }
 }
 
@@ -452,6 +495,9 @@ private struct ProfileEditor: View {
         VStack(alignment: .leading, spacing: 22) {
             Text("编辑服务器").font(.system(size: 22, weight: .semibold))
             ConnectionIdentityFields(app: app, draft: $draft, secret: $secret, showingHelp: $showingHelp, access: $access).disabled(saving)
+            if draft.profile.connectionMode == .direct {
+                DirectPrivateKeyField(draft: $draft, secret: $secret, error: $error).disabled(saving)
+            }
             DisclosureGroup("默认目录", isExpanded: $directoriesExpanded) {
                 StartDirectoryFields(local: $localDirectory, remote: $remoteDirectory).padding(.top, 14)
             }.font(.system(size: 12)).disabled(saving)
@@ -478,7 +524,8 @@ private struct ProfileEditor: View {
         draft.profile.remoteStartDirectory = remoteDirectory.isEmpty ? nil : remoteDirectory
         do {
             let resolved = try draft.resolved()
-            if resolved.authenticationKind != profile.authenticationKind || resolved.connectionMode != profile.connectionMode
+            if resolved.authenticationKind != profile.authenticationKind || resolved.privateKeyPath != profile.privateKeyPath
+                || resolved.keyRequiresPassphrase != profile.keyRequiresPassphrase || resolved.connectionMode != profile.connectionMode
                 || resolved.jumpServer?.targetHost != profile.jumpServer?.targetHost || resolved.jumpServer?.targetUsername != profile.jumpServer?.targetUsername
                 || resolved.jumpServer?.accessProfileID != profile.jumpServer?.accessProfileID
                 || (resolved.connectionMode == .direct && resolved.endpoint != profile.endpoint) {

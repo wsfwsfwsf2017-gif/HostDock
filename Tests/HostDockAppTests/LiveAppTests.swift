@@ -382,3 +382,46 @@ private func clean(_ store: any FileStore, root: String) async throws {
     }
     try await remove(root)
 }
+
+@MainActor
+@Test(.enabled(if: ProcessInfo.processInfo.environment["HOSTDOCK_LOOPBACK_KEY_FIXTURE"] != nil))
+func directKeyAuthenticatesShellSFTPReconnectAndBackground() async throws {
+    let directory = URL(fileURLWithPath: try #require(ProcessInfo.processInfo.environment["HOSTDOCK_LOOPBACK_KEY_FIXTURE"]))
+    let port = try #require(Int(String(contentsOf: directory.appendingPathComponent("port"), encoding: .utf8)))
+    let endpoint = ConnectionEndpoint(host: "127.0.0.1", port: port, username: "hostdock-test")
+    let restore = seedHostKey(endpoint, fingerprint: nil); defer { restore() }
+    _ = NSApplication.shared
+    for name in ["rsa", "rsa-locked", "ed25519", "ed25519-locked"] {
+        let fixture = try SessionFixture(); defer { fixture.clean() }
+        let catalog = ConnectionCatalog(storage: MemoryConnectionStorage())
+        let credentials = MemoryCredentialStore()
+        let records = AutomationRecords(storage: FileAutomationRecordStorage(directory: fixture.root.appendingPathComponent("records")))
+        let app = AppModel(catalog: catalog, credentials: credentials, automationRecords: records)
+        let profile = ConnectionProfile(name: "回环测试", endpoint: endpoint, localStartDirectory: fixture.root.path)
+        var draft = ConnectionFormDraft(profile)
+        var secret = ""
+        try draft.selectDirectKey(directory.appendingPathComponent(name), secret: &secret)
+        let phrase = name.hasSuffix("-locked") ? "fixture-passphrase" : nil
+        do {
+            app.showConnections()
+            let session = try app.connectFromPicker(profile: draft.validated(), password: phrase, rememberPassword: true)
+            try await waitUntil { !session.connecting }
+            try #require(session.connected, "\(name) 认证失败 \(session.connectionError ?? "")")
+            try await waitUntil { String(decoding: session.terminal.view.getBufferAsData(), as: UTF8.self).contains("FIXTURE_SHELL_READY") }
+            #expect(session.remote.roots.contains { $0.entry.name == "readable" })
+            let saved = try #require(catalog.profiles.first)
+            #expect(try await credentials.read(account: saved.credentialAccount) == phrase)
+            #expect(catalog.recent.first?.draft().keyRequiresPassphrase == (phrase != nil))
+            await session.shutdown()
+            try #require(app.canReconnect(session), "原标签应可重连")
+            app.reconnect(session)
+            try await waitUntil { !session.connecting }
+            try #require(session.connected && app.sessions.count == 1, "\(name) 重连失败 \(session.connectionError ?? "未连接")")
+            let background = try app.connectBackground(profile: saved)
+            try await waitUntil { !background.connecting }
+            #expect(background.connected && background.id != session.id && app.sessions.count == 1)
+            #expect(background.remote.roots.contains { $0.entry.name == "readable" })
+            await app.shutdown()
+        } catch { await app.shutdown(); throw error }
+    }
+}

@@ -113,7 +113,7 @@ final class SessionModel: ObservableObject, Identifiable {
         if transferring { return "文件操作中" }
         if connecting { return "正在连接" }
         if connected { return "已连接" }
-        if passwordRequired { return profile.authenticationKind == .rsaKey ? "需要解锁密钥" : "需要密码" }
+        if passwordRequired { return profile.authenticationKind != .password ? "需要解锁密钥" : "需要密码" }
         return connectionError == nil ? "已断开" : "连接失败"
     }
 
@@ -185,9 +185,9 @@ final class SessionModel: ObservableObject, Identifiable {
                 case .password:
                     guard let secret else { diagnosticFailure = .authentication; passwordRequired = true; return }
                     authentication = .password(secret)
-                case .rsaKey:
+                case .rsaKey, .ed25519Key:
                     if profile.keyRequiresPassphrase && secret == nil { diagnosticFailure = .keyPassphrase; passwordRequired = true; return }
-                    authentication = .rsaKey(path: profile.privateKeyPath ?? "", passphrase: secret)
+                    authentication = profile.privateKeyAuthentication(passphrase: secret)
                 }
                 let result = try await connection.connect(
                     host: endpoint.host, port: endpoint.port, username: endpoint.username, authentication: authentication,
@@ -352,7 +352,7 @@ final class SessionModel: ObservableObject, Identifiable {
                         authentication = .password(secret)
                     } else {
                         if original.keyRequiresPassphrase && secret == nil { passwordRequired = true; throw SSHConnectionFailure.keyPassphrase }
-                        authentication = .rsaKey(path: original.privateKeyPath ?? "", passphrase: secret)
+                        authentication = original.privateKeyAuthentication(passphrase: secret)
                     }
                     try Task.checkCancellation()
                     connecting = true
@@ -392,7 +392,7 @@ final class SessionModel: ObservableObject, Identifiable {
         do {
             var record = profile
             record.lastValidatedAt = Date(); record.rememberPassword = true
-            record.keyRequiresPassphrase = access?.keyRequiresPassphrase ?? (profile.authenticationKind == .rsaKey && secret != nil)
+            record.keyRequiresPassphrase = access?.keyRequiresPassphrase ?? (profile.authenticationKind != .password && secret != nil)
             var verifiedAccess = access
             verifiedAccess?.lastValidatedAt = record.lastValidatedAt
             let account = access?.credentialAccount ?? record.credentialAccount

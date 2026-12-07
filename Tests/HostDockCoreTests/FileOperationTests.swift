@@ -55,22 +55,22 @@ func rsaPEMAndEncryptedOpenSSHUseExistingImporterWithoutPersistingSecrets(rounds
         return path
     }
     let pem = try generate("pem", format: "PEM", phrase: "")
-    #expect(try !RSAKeyInfo.inspect(path: pem).requiresPassphrase)
+    #expect(try !SSHPrivateKeyInfo.inspect(path: pem).requiresPassphrase)
     _ = try SSHAuthentication.rsaKey(path: pem, passphrase: nil).method(username: "姓名@ssta@192.0.2.1")
     let encrypted = try generate("encrypted", format: "RFC4716", phrase: "synthetic-key-phrase")
-    #expect(try RSAKeyInfo.inspect(path: encrypted).requiresPassphrase)
+    #expect(try SSHPrivateKeyInfo.inspect(path: encrypted).requiresPassphrase)
     let before = try Data(contentsOf: URL(fileURLWithPath: encrypted))
     #expect(throws: SSHConnectionFailure.self) { try SSHAuthentication.rsaKey(path: encrypted, passphrase: nil).method(username: "test") }
     _ = try SSHAuthentication.rsaKey(path: encrypted, passphrase: "synthetic-key-phrase").method(username: "test")
     #expect(throws: SSHConnectionFailure.keyPassphrase) { try SSHAuthentication.rsaKey(path: encrypted, passphrase: "synthetic-wrong").method(username: "test") }
     #expect(try Data(contentsOf: URL(fileURLWithPath: encrypted)) == before)
-    #expect(throws: SSHConnectionFailure.keyFormat) { try RSAKeyInfo.inspect(path: pem + ".pub") }
+    #expect(throws: SSHConnectionFailure.keyFormat) { try SSHPrivateKeyInfo.inspect(path: pem + ".pub") }
     #expect(throws: SSHConnectionFailure.self) { try SSHAuthentication.rsaKey(path: root.appendingPathComponent("missing").path, passphrase: nil).method(username: "test") }
     #expect(try FileManager.default.contentsOfDirectory(atPath: root.path).count == 4)
     let damaged = root.appendingPathComponent("damaged")
     for value in ["-----BEGIN OPENSSH PRIVATE KEY-----\ngarbage\n-----END OPENSSH PRIVATE KEY-----", "-----BEGIN ENCRYPTED PRIVATE KEY-----\ngarbage\n-----END ENCRYPTED PRIVATE KEY-----"] {
         try Data(value.utf8).write(to: damaged)
-        #expect(throws: SSHConnectionFailure.keyFormat) { try RSAKeyInfo.inspect(path: damaged.path) }
+        #expect(throws: SSHConnectionFailure.keyFormat) { try SSHPrivateKeyInfo.inspect(path: damaged.path) }
         #expect(throws: SSHConnectionFailure.keyFormat) { try SSHAuthentication.rsaKey(path: damaged.path, passphrase: nil).method(username: "test") }
     }
 }
