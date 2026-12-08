@@ -93,8 +93,8 @@ final class AppModel: ObservableObject {
         Task { await refreshSavedConnections() }
     }
 
-    var savedProfiles: [ConnectionProfile] { catalog.profiles.filter { readyProfileIDs.contains($0.id) } }
-    var pendingProfiles: [ConnectionProfile] { catalog.profiles.filter { !readyProfileIDs.contains($0.id) } }
+    var savedProfiles: [ConnectionProfile] { catalog.document.profiles.filter { readyProfileIDs.contains($0.id) } }
+    var pendingProfiles: [ConnectionProfile] { catalog.document.profiles.filter { !readyProfileIDs.contains($0.id) } }
     var preferredAccessProfile: JumpServerAccessProfile? {
         catalog.accessProfiles.first { $0.id.uuidString == preferences.string(forKey: "HostDock.PreferredJumpServerAccess") } ?? catalog.accessProfiles.first
     }

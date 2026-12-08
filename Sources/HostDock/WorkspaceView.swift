@@ -83,7 +83,7 @@ struct WorkspaceView: View {
 private struct ServerSidebar: View {
     @ObservedObject var app: AppModel
     @ObservedObject private var catalog: ConnectionCatalog
-    @ViewState private var category = ConnectionPickerTab.saved
+    @ViewState private var category = ConnectionPickerTab.recent
     @ViewState private var search = ""
     @ViewState private var pendingExpanded = false
     @ViewState private var deleting: ConnectionProfile?
@@ -108,31 +108,33 @@ private struct ServerSidebar: View {
                     .buttonStyle(DockButtonStyle()).help("新建连接（⌘K）").accessibilityLabel("新建连接")
                     .disabled(app.pickerCancelling || app.shuttingDown)
             }.padding(.horizontal, 16).frame(height: 60)
-            DockTabs(options: [(ConnectionPickerTab.saved, "已保存"), (.recent, "最近访问")], selection: $category)
+            DockTabs(options: [(ConnectionPickerTab.recent, "最近访问"), (.saved, "已保存")], selection: $category)
                 .padding(.horizontal, 10).accessibilityLabel("服务器分类")
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass").foregroundStyle(DockTheme.secondary)
                 TextField("搜索服务器", text: $search).textFieldStyle(.plain).accessibilityLabel("搜索服务器")
             }.font(.system(size: 12)).padding(11).background(DockTheme.surface, in: RoundedRectangle(cornerRadius: 8)).padding(10)
-            ScrollView {
-                LazyVStack(spacing: 5) {
-                    if category == .saved {
-                        ForEach(app.savedProfiles.filter(matches)) { profile in serverRow(profile) }
-                        if !app.pendingProfiles.isEmpty {
-                            DisclosureGroup("待完善（\(app.pendingProfiles.count)）", isExpanded: $pendingExpanded) {
-                                ForEach(app.pendingProfiles.filter(matches)) { profile in serverRow(profile) }
-                            }.font(.system(size: 12)).foregroundStyle(DockTheme.secondary).padding(.horizontal, 4).padding(.top, 12)
-                        }
-                        if catalog.profiles.isEmpty { empty("尚未保存服务器") }
-                        else if !catalog.profiles.contains(where: matches) { empty("没有匹配的服务器") }
-                    } else {
+            if category == .saved {
+                List {
+                    movableRows(app.savedProfiles.filter(matches))
+                    if !app.pendingProfiles.isEmpty {
+                        DisclosureGroup("待完善（\(app.pendingProfiles.count)）", isExpanded: $pendingExpanded) {
+                            movableRows(app.pendingProfiles.filter(matches))
+                        }.font(.system(size: 12)).foregroundStyle(DockTheme.secondary)
+                    }
+                    if catalog.profiles.isEmpty { empty("尚未保存服务器") }
+                    else if !catalog.profiles.contains(where: matches) { empty("没有匹配的服务器") }
+                }.listStyle(.plain).scrollContentBackground(.hidden)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 5) {
                         ForEach(catalog.recent.filter { matches($0.draft()) }) { recent in
                             serverRow(catalog.profile(for: recent.endpoint) ?? recent.draft())
                         }
                         if catalog.recent.isEmpty { empty("暂无最近访问") }
                         else if !catalog.recent.contains(where: { matches($0.draft()) }) { empty("没有匹配的服务器") }
-                    }
-                }.padding(.horizontal, 10).padding(.bottom, 12)
+                    }.padding(.horizontal, 10).padding(.bottom, 12)
+                }
             }
             if category == .recent && !catalog.recent.isEmpty {
                 HStack { Spacer(); Button("清空历史") { clearingHistory = true }.buttonStyle(.plain).font(.caption).foregroundStyle(DockTheme.secondary) }
@@ -147,6 +149,26 @@ private struct ServerSidebar: View {
         }
         .confirmationDialog("清空最近访问？已保存服务器和认证将保留。", isPresented: $clearingHistory) {
             Button("清空历史", role: .destructive) { do { try catalog.clearHistory() } catch { app.workspaceNotice = error.localizedDescription } }
+        }
+    }
+
+    private func movableRows(_ profiles: [ConnectionProfile]) -> some View {
+        ForEach(profiles) { profile in
+            HStack(spacing: 0) {
+                serverRow(profile)
+                // 让列表接收手柄上的鼠标事件，避免连接按钮拦截拖动。
+                Image(systemName: "line.3.horizontal")
+                    .font(.system(size: 11)).foregroundStyle(DockTheme.secondary)
+                    .frame(width: 24, height: 36).accessibilityHidden(true).allowsHitTesting(false)
+            }
+            .listRowInsets(EdgeInsets(top: 2, leading: 4, bottom: 3, trailing: 4))
+            .listRowSeparator(.hidden)
+        }
+        .onMove { offsets, destination in
+            var ids = profiles.map(\.id)
+            ids.move(fromOffsets: offsets, toOffset: destination)
+            do { try catalog.reorderProfiles(ids) }
+            catch { app.workspaceNotice = error.localizedDescription }
         }
     }
 

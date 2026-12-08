@@ -268,10 +268,11 @@ struct RecentConnection: Identifiable, Codable, Equatable, Sendable {
 
 struct ConnectionDocument: Codable, Equatable, Sendable {
     var version = 5
+    private let preservesProfileOrder = true
     var profiles: [ConnectionProfile] = []
     var recent: [RecentConnection] = []
     var jumpServerAccessProfiles: [JumpServerAccessProfile] = []
-    enum CodingKeys: String, CodingKey { case version, profiles, recent, jumpServerAccessProfiles }
+    enum CodingKeys: String, CodingKey { case version, profiles, recent, jumpServerAccessProfiles, preservesProfileOrder }
     init(profiles: [ConnectionProfile] = [], recent: [RecentConnection] = [], jumpServerAccessProfiles: [JumpServerAccessProfile] = []) {
         self.profiles = profiles; self.recent = recent; self.jumpServerAccessProfiles = jumpServerAccessProfiles
     }
@@ -279,6 +280,9 @@ struct ConnectionDocument: Codable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         version = try c.decode(Int.self, forKey: .version)
         profiles = try c.decode([ConnectionProfile].self, forKey: .profiles)
+        if try c.decodeIfPresent(Bool.self, forKey: .preservesProfileOrder) != true {
+            profiles.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        }
         recent = try c.decode([RecentConnection].self, forKey: .recent)
         jumpServerAccessProfiles = try c.decodeIfPresent([JumpServerAccessProfile].self, forKey: .jumpServerAccessProfiles) ?? []
     }
@@ -370,8 +374,11 @@ final class ConnectionCatalog: ObservableObject {
     func save(_ profile: ConnectionProfile, accessProfile: JumpServerAccessProfile? = nil, replaceAccess: Bool = false) throws {
         let profile = try validate(profile)
         var next = document
-        next.profiles.removeAll { $0.id == profile.id }
-        next.profiles.append(profile)
+        if let index = next.profiles.firstIndex(where: { $0.id == profile.id }) {
+            next.profiles[index] = profile
+        } else {
+            next.profiles.insert(profile, at: 0)
+        }
         if let accessProfile {
             let access = try accessProfile.validated()
             guard profile.jumpServer?.accessProfileID == access.id, access.matches(profile) else { throw HostDockError("堡垒机配置与验证目标不一致。") }
@@ -425,6 +432,19 @@ final class ConnectionCatalog: ObservableObject {
             throw HostDockError("这台服务器和用户名已保存，请编辑已有记录。")
         }
         return profile
+    }
+
+    func reorderProfiles(_ orderedIDs: [UUID]) throws {
+        let visibleIDs = Set(orderedIDs)
+        let indices = document.profiles.indices.filter { visibleIDs.contains(document.profiles[$0].id) }
+        guard indices.count == orderedIDs.count, visibleIDs.count == orderedIDs.count else { return }
+        let entries = Dictionary(uniqueKeysWithValues: indices.map { (document.profiles[$0].id, document.profiles[$0]) })
+        var next = document
+        for (index, id) in zip(indices, orderedIDs) {
+            guard let profile = entries[id] else { return }
+            next.profiles[index] = profile
+        }
+        if next.profiles != document.profiles { try commit(next) }
     }
 
     func remove(_ profile: ConnectionProfile) throws {

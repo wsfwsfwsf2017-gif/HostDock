@@ -221,3 +221,30 @@ func waitUntil(_ condition: () -> Bool) async throws {
     }
     throw HostDockError("等待应用状态超时")
 }
+
+@MainActor
+@Test func savedSidebarOrderSurvivesEditsRefreshFiltersAndRestart() throws {
+    let a = sampleProfile(1), b = sampleProfile(2), c = sampleProfile(3)
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+    let storage = FileConnectionStorage(url: directory.appendingPathComponent("connections.json"))
+    let data = try JSONEncoder().encode(ConnectionDocument(profiles: [b, a]))
+    var legacy = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    legacy.removeValue(forKey: "preservesProfileOrder")
+    try JSONSerialization.data(withJSONObject: legacy).write(to: storage.url)
+    let catalog = ConnectionCatalog(storage: storage)
+    #expect(catalog.document.profiles == [a, b])
+    try catalog.save(c)
+    #expect(catalog.document.profiles == [c, a, b])
+    try catalog.recordSuccess(profile: c)
+    try catalog.reorderProfiles([b.id, c.id])
+    var renamed = c
+    renamed.name = "另一别称"
+    try catalog.save(renamed)
+    let restarted = ConnectionCatalog(storage: storage)
+    #expect(restarted.document.profiles == [b, a, renamed])
+    #expect(restarted.recent == catalog.recent && restarted.recent.first?.endpoint == c.endpoint)
+    try restarted.remove(b)
+    #expect(restarted.document.profiles == [a, renamed])
+}
