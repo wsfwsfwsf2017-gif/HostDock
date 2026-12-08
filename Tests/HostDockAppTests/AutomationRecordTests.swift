@@ -324,3 +324,19 @@ func recordController(_ fixture: SessionFixture, transports: [FakeSessionConnect
     #expect(try await failing.loadProtections().count == 1)
     await secondController.setEnabled(false); await secondApp.shutdown()
 }
+
+@MainActor
+@Test func emptyRecordTerminalKeepsHeaderAtTop() throws {
+    let fixture = try SessionFixture()
+    defer { fixture.clean() }
+    let app = fixture.app(transports: [])
+    let record = app.automationRecords.begin(profile: fixture.profiles[0])
+    for size in [NSSize(width: 1200, height: 760), NSSize(width: 550, height: 350)] {
+        for terminal in [false, true] {
+            record.showingTerminal = terminal
+            let controller = NSHostingController(rootView: AutomationRecordView(app: app, record: record))
+            let measured = controller.sizeThatFits(in: size)
+            #expect(abs(measured.height - size.height) <= 1)
+        }
+    }
+}

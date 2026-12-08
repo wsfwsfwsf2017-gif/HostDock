@@ -37,7 +37,10 @@ struct AutomationRecordView: View {
                 ProgressView("读取记录…").frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if record.showingTerminal {
                 if record.hasTerminal { TerminalSurface(controller: record.terminal()).padding(8) }
-                else { ContentUnavailableView("暂无交互终端输出", systemImage: "terminal", description: Text("命令结果可在「操作记录」中查看")) }
+                else {
+                    ContentUnavailableView("暂无交互终端输出", systemImage: "terminal", description: Text("命令结果可在「操作记录」中查看"))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             } else {
                 AutomationRecordText(text: operationText, trace: record.openTrace)
             }
