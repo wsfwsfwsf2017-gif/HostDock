@@ -34,6 +34,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var sessions: [SessionModel] = []
     @Published private(set) var backgroundSessions: [SessionModel] = []
     @Published private(set) var recordTabs: [AutomationRecord] = []
+    private(set) var pendingRecordOpen: RecordOpenTrace?
     @Published private(set) var workspaceTabIDs: [UUID] = []
     var selectedRecord: AutomationRecord? { recordTabs.first { $0.id == selectedSessionID } }
     var allSessions: [SessionModel] { sessions + backgroundSessions }
@@ -249,21 +250,40 @@ final class AppModel: ObservableObject {
         return "\(session.profile.name) · \(index + 1)"
     }
 
+    func requestRecordOpen(_ trace: RecordOpenTrace) -> Bool {
+        guard pendingRecordOpen == nil, !closingTabs, !shuttingDown else { return false }
+        pendingRecordOpen = trace
+        trace.afterClose { [weak self, weak trace] closed in
+            guard let self, let trace, self.pendingRecordOpen === trace else { return }
+            self.pendingRecordOpen = nil
+            guard !self.closingTabs, !self.shuttingDown else { return }
+            guard closed, let record = self.automationRecords.viewableRecord(id: trace.recordID) else {
+                trace.mark(.recordOpenAborted)
+                self.workspaceNotice = closed ? "这条 AI 记录已删除。" : "未能确认浮窗已关闭，请重新查看记录。"
+                return
+            }
+            trace.mark(.recordOpenResumed)
+            self.showRecord(record, trace: trace)
+        }
+        return true
+    }
+
     func showRecord(_ record: AutomationRecord, trace: RecordOpenTrace? = nil) {
         guard !closingTabs, !shuttingDown else { return }
         record.openTrace = trace
         diagnostics.record(recordTabs.contains(where: { $0.id == record.id }) ? .recordTabLocated : .recordTabCreateRequested,
-                           id: record.id, relatedID: record.header.sessionID, layout: workspace.layout.rawValue,
+                           id: record.id, relatedID: trace?.id ?? record.header.sessionID, layout: workspace.layout.rawValue,
                            tabs: workspaceTabIDs.count, critical: true)
         if !recordTabs.contains(where: { $0.id == record.id }) {
             recordTabs.append(record); workspaceTabIDs.append(record.id)
             diagnostics.record(.recordTabCreated, id: record.id, relatedID: trace?.id, tabs: workspaceTabIDs.count, critical: true)
         }
         selectTab(record.id)
-        let window = NSApp.keyWindow
-        trace?.mark(.recordFocusResetStarted, focusWindow: trace?.focusTarget(window))
-        let accepted = window?.makeFirstResponder(nil)
-        trace?.mark(.recordFocusResetFinished, focusAccepted: accepted)
+        if let window = NSApp.keyWindow, sessions.contains(where: { window.firstResponder === $0.terminal.view }) {
+            trace?.mark(.recordFocusResetStarted, focusWindow: trace?.focusTarget(window))
+            let accepted = window.makeFirstResponder(nil)
+            trace?.mark(.recordFocusResetFinished, focusAccepted: accepted)
+        }
         Task { [weak self] in
             guard let self, self.recordTabs.contains(where: { $0.id == record.id }) else { return }
             await self.automationRecords.open(record)
@@ -329,6 +349,7 @@ final class AppModel: ObservableObject {
 
     private func startClosingTabs(_ targets: [SessionModel]) -> Task<Void, Never> {
         closeAllSelection = nil; closeAllConfirmationPresented = false
+        pendingRecordOpen = nil
         closingTabs = true
         let views = recordTabs.map(\.id)
         let task = Task { @MainActor [self] in

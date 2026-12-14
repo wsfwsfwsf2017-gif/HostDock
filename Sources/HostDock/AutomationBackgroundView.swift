@@ -25,11 +25,10 @@ struct AutomationBackgroundButton: View {
                     app.diagnostics.record(.popoverDismissRequested, id: profile.id, critical: true)
                     presented = false
                     app.showProfile(profile, authenticating: true)
-                }, openRecord: { record, trace in
+                }, openRecord: { trace in
                     trace.mark(.popoverDismissRequested)
                     presented = false
                     trace.mark(.popoverDismissBindingCleared)
-                    app.showRecord(record, trace: trace)
                 })
             }
     }
@@ -40,12 +39,12 @@ struct AutomationBackgroundView: View {
     @ObservedObject var controller: AutomationController
     @ObservedObject private var history: AutomationRecords
     var openAuthentication: (ConnectionProfile) -> Void = { _ in }
-    var openRecord: (AutomationRecord, RecordOpenTrace) -> Void
+    var openRecord: (RecordOpenTrace) -> Void
     @ViewState private var source = RecordPopoverAnchor.Source()
     @ViewState private var showHistory = false
     @ViewState private var clearing = false
     init(app: AppModel, controller: AutomationController, openAuthentication: @escaping (ConnectionProfile) -> Void = { _ in },
-         openRecord: @escaping (AutomationRecord, RecordOpenTrace) -> Void = { _, _ in }) {
+         openRecord: @escaping (RecordOpenTrace) -> Void = { _ in }) {
         self.app = app; self.controller = controller; self.history = app.automationRecords
         self.openAuthentication = openAuthentication; self.openRecord = openRecord
     }
@@ -133,7 +132,7 @@ struct AutomationBackgroundView: View {
             .background(DockTheme.surface).foregroundStyle(DockTheme.text).tint(DockTheme.accent)
             .background { RecordPopoverAnchor(source: source).frame(width: 0, height: 0).allowsHitTesting(false).accessibilityHidden(true) }
             .onDisappear {
-                if let trace = source.opening { trace.mark(.popoverDisappeared) }
+                if let trace = source.opening { trace.disappeared() }
                 else { app.diagnostics.record(.popoverDisappeared) }
             }
             .confirmationDialog("清空已结束且未打开查看的记录？保护状态将保留。", isPresented: $clearing) {
@@ -142,10 +141,12 @@ struct AutomationBackgroundView: View {
     }
 
     private func viewRecord(_ record: AutomationRecord) {
+        guard source.opening == nil else { return }
         let trace = RecordOpenTrace(recordID: record.id, window: source.view?.window, diagnostics: app.diagnostics)
-        source.opening = trace
         trace.mark(.viewRecordClicked)
-        openRecord(record, trace)
+        guard app.requestRecordOpen(trace) else { return }
+        source.opening = trace
+        openRecord(trace)
     }
 
     private func noticeRow(_ notice: BackgroundConnectionNotice) -> some View {

@@ -245,6 +245,9 @@ final class AutomationRecords: ObservableObject {
         restoreTask = task; await task.value; restoreTask = nil
     }
     func record(sessionID: UUID) -> AutomationRecord? { records.first { $0.header.sessionID == sessionID } }
+    func viewableRecord(id: UUID) -> AutomationRecord? {
+        deleting.contains(id) ? nil : records.first { $0.id == id }
+    }
     func begin(profile: ConnectionProfile, sessionID: UUID? = nil) -> AutomationRecord {
         prune(required: 0)
         let header = AutomationRecordHeader(sessionID: sessionID, name: profile.name, host: profile.targetHost,

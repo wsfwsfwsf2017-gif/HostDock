@@ -7,6 +7,7 @@ enum DiagnosticEvent: String, Codable, Sendable {
     case runStarted, runEnded, operationStarted, operationFinished, cancelled
     case viewRecordClicked, popoverDismissRequested, popoverDisappeared
     case popoverDismissBindingCleared, popoverWillClose, popoverDidClose
+    case recordWaitingForPopoverClose, recordOpenResumed, recordOpenAborted
     case recordFocusResetStarted, recordFocusResetFinished, recordTabBodyEntered, recordPaneBodyEntered
     case recordTextFirstLayoutStarted, recordTextFirstLayoutFinished
     case recordTabCreateRequested, recordTabCreated, recordTabLocated, recordTabClosed, recordViewAppeared, recordViewDisappeared

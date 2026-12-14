@@ -5,7 +5,7 @@ import SwiftUI
 import Testing
 @testable import HostDock
 
-private struct DiagnosticFixture {
+struct DiagnosticFixture {
     let root: URL
     var directory: URL { root.appendingPathComponent("logs") }
     var reports: URL { root.appendingPathComponent("reports") }
@@ -54,6 +54,52 @@ private func diagnosticProcess(_ executable: String, _ arguments: [String]) thro
 
 @Suite(.serialized)
 struct DiagnosticsTests {
+    @Test @MainActor func onlyMatchingPopoverCanOpenPendingRecordOnNextTurn() async throws {
+        let fixture = try SessionFixture(); defer { fixture.clean() }
+        let app = fixture.app(transports: [])
+        let history = app.automationRecords
+        let window = NSWindow()
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let target = NSPopover(), other = NSPopover()
+        let controller = NSViewController()
+        controller.view = NSView()
+        window.contentView = controller.view
+        target.contentViewController = controller
+        let session = UUID()
+        let record = history.begin(profile: sampleProfile(), sessionID: session)
+        func request() -> RecordOpenTrace {
+            RecordOpenTrace(recordID: record.id, window: window, diagnostics: .disabled)
+        }
+        func post(_ name: Notification.Name, _ popover: NSPopover) {
+            NotificationCenter.default.post(name: name, object: popover)
+        }
+        #expect(app.requestRecordOpen(request()))
+        #expect(!app.requestRecordOpen(request()))
+        post(NSPopover.willCloseNotification, target)
+        post(NSPopover.didCloseNotification, other)
+        history.end(sessionID: session, reason: "已结束")
+        await Task.yield()
+        #expect(app.workspaceTabIDs.isEmpty)
+        post(NSPopover.didCloseNotification, target)
+        #expect(app.workspaceTabIDs.isEmpty)
+        try await waitUntil { app.selectedRecord === record && !record.loading }
+        #expect(!record.active)
+        #expect(app.requestRecordOpen(request()))
+        post(NSPopover.willCloseNotification, target)
+        post(NSPopover.didCloseNotification, target)
+        try await waitUntil { app.pendingRecordOpen == nil }
+        #expect(app.workspaceTabIDs == [record.id])
+        app.closeRecord(record.id)
+        #expect(app.requestRecordOpen(request()))
+        post(NSPopover.willCloseNotification, target)
+        await history.delete(record)
+        post(NSPopover.didCloseNotification, target)
+        try await waitUntil { app.workspaceNotice != nil }
+        #expect(app.workspaceTabIDs.isEmpty)
+        await app.shutdown()
+    }
+
     @Test @MainActor func recordOpenTraceMatchesThePopoverAndDistinguishesRepeatClicks() throws {
         let fixture = try DiagnosticFixture(); defer { fixture.clean() }
         let log = fixture.log(), recordID = UUID()

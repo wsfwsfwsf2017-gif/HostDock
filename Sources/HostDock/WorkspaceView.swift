@@ -210,21 +210,23 @@ private struct WorkspaceTabs: View {
                 ScrollView(.horizontal) {
                     HStack(spacing: 4) {
                         ForEach(app.workspaceTabIDs, id: \.self) { id in
-                            if let session = app.sessions.first(where: { $0.id == id }) {
-                                ConnectionTab(app: app, session: session).id(id)
-                            } else if let record = app.recordTabs.first(where: { $0.id == id }) {
-                                AutomationRecordTab(app: app, record: record).id(id)
+                            Group {
+                                if let session = app.sessions.first(where: { $0.id == id }) {
+                                    ConnectionTab(app: app, session: session)
+                                } else if let record = app.recordTabs.first(where: { $0.id == id }) {
+                                    AutomationRecordTab(app: app, record: record)
+                                }
+                            }.id(id).task(id: app.selectedSessionID == id) { @MainActor in
+                                guard app.selectedSessionID == id else { return }
+                                await Task.yield()
+                                guard !Task.isCancelled, app.selectedSessionID == id, app.workspaceTabIDs.contains(id) else { return }
+                                app.diagnostics.record(.tabScrollStarted, id: id, tabs: app.workspaceTabIDs.count, critical: true)
+                                proxy.scrollTo(id, anchor: .trailing)
+                                app.diagnostics.record(.tabScrollFinished, id: id)
                             }
                         }
                     }.padding(.horizontal, 8)
                 }.scrollIndicators(.hidden)
-                    .onChange(of: app.selectedSessionID, initial: true) { _, id in
-                        if let id {
-                            app.diagnostics.record(.tabScrollStarted, id: id, tabs: app.workspaceTabIDs.count, critical: true)
-                            proxy.scrollTo(id, anchor: .trailing)
-                            app.diagnostics.record(.tabScrollFinished, id: id)
-                        }
-                    }
             }.frame(maxWidth: .infinity)
             DockTabs(options: WorkspaceLayout.allCases.map { ($0, $0.title) }, selection: Binding(get: { app.workspace.layout }, set: app.setLayout))
                 .frame(width: 186).accessibilityLabel("工作区布局").disabled(app.workspaceTabIDs.isEmpty)

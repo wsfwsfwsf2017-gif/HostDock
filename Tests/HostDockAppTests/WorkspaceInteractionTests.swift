@@ -159,3 +159,119 @@ func startWorkspaceProbe() {
         }
     }
 }
+
+@MainActor
+private func recordButtons(_ label: String, in window: NSWindow) -> [NSObject] {
+    guard let root = window.contentView else { return [] }
+    return elements(root).filter { object in
+        let name = NSSelectorFromString("accessibilityLabel")
+        guard object.responds(to: name), object.responds(to: NSSelectorFromString("accessibilityPerformPress")),
+              let title = object.perform(name)?.takeUnretainedValue() as? String else { return false }
+        return title.contains(label)
+    }
+}
+
+// Run separately in a window session with HOSTDOCK_RECORD_POPOVER_CHECK=<iterations>.
+@MainActor
+@Test(.enabled(if: ProcessInfo.processInfo.environment["HOSTDOCK_RECORD_POPOVER_CHECK"] != nil))
+func recordPopoverClosesBeforeWorkspaceChanges() async throws {
+    let count = Int(ProcessInfo.processInfo.environment["HOSTDOCK_RECORD_POPOVER_CHECK"] ?? "") ?? 1
+    let fixture = try SessionFixture(); defer { fixture.clean() }
+    let diagnostics = try DiagnosticFixture(); defer { diagnostics.clean() }
+    let log = diagnostics.log()
+    let transports = [FakeSessionConnection(home: fixture.remote(0), failure: .network)]
+        + (0..<4).map { _ in FakeSessionConnection(home: fixture.remote(1)) }
+    let credentials = MemoryCredentialStore()
+    let app = fixture.app(transports: transports, credentials: credentials, diagnostics: log)
+    let failed = try app.connect(profile: fixture.profiles[0], password: "synthetic", rememberPassword: false)
+    let online = try app.connect(profile: fixture.profiles[1], password: "synthetic", rememberPassword: false)
+    let history = app.automationRecords
+    let suite = "HostDock-record-probe-" + UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    app.automation = AutomationController(app: app, defaults: defaults, socketURL: fixture.root.appendingPathComponent("control.sock"))
+    await app.automation.setEnabled(true)
+    try #require(app.automation.enabled)
+    for index in 1...3 {
+        var profile = sampleProfile(index)
+        profile.localStartDirectory = fixture.root.path
+        try await credentials.save("synthetic", account: profile.credentialAccount)
+        try app.connectBackground(profile: profile)
+    }
+    try await waitUntil { failed.connectionError != nil && online.terminalReady && app.backgroundSessions.allSatisfy(\.connected) }
+    let target = try #require(history.record(sessionID: app.backgroundSessions[1].id))
+    history.emit(target, kind: .result, title: "synthetic")
+    let old = history.begin(profile: sampleProfile(4), sessionID: UUID())
+    history.end(sessionID: try #require(old.header.sessionID), reason: "测试结束")
+    NSApp.setActivationPolicy(.accessory)
+    let window = interactionWindow(app: app); defer { window.close() }
+    window.orderBack(nil)
+    let output = Task { @MainActor in
+        while !Task.isCancelled {
+            await transports[1].emit("synthetic\r\n")
+            history.emit(target, kind: .terminal, data: Data("output\r\n".utf8))
+            try await Task.sleep(for: .milliseconds(70))
+        }
+    }
+    defer { output.cancel() }
+    for iteration in 0..<count {
+        let layout = WorkspaceLayout.allCases[iteration % WorkspaceLayout.allCases.count]
+        app.setLayout(layout)
+        app.selectTab(online.id)
+        try await Task.sleep(for: .milliseconds(100))
+        try await waitUntil { !recordButtons("AI 后台", in: window).isEmpty }
+        let button = try #require(recordButtons("AI 后台", in: window).first)
+        try #require(press(button))
+        var popover: NSWindow?
+        try await waitUntil {
+            popover = NSApp.windows.first { $0 !== window && $0.isVisible && recordButtons("查看记录", in: $0).count == 3 }
+            return popover != nil
+        }
+        let panel = try #require(popover)
+        let historical = iteration % 5 == 4
+        if historical {
+            try #require(press(try modeButton("历史记录", in: panel)))
+            try await waitUntil { recordButtons("查看记录", in: panel).count == 1 }
+        }
+        let record = historical ? old : target
+        let buttons = recordButtons("查看记录", in: panel)
+        let view = buttons[historical ? 0 : 1]
+        try #require(press(view))
+        if iteration.isMultiple(of: 4) { _ = press(view) }
+        try await waitUntil { !panel.isVisible && app.selectedRecord === record && record.loaded && !record.loading }
+        try await Task.sleep(for: .milliseconds(70))
+        try #require(app.recordTabs.count == 1 && app.workspace.layout == layout)
+        try #require(!record.events.isEmpty)
+        app.selectTab(online.id)
+        try await Task.sleep(for: .milliseconds(35))
+        try #require(press(try modeButton("关闭 AI 记录查看", in: window)))
+        try await waitUntil { app.workspaceTabIDs.count == 2 }
+    }
+    output.cancel()
+    log.flush()
+    let rows = try diagnostics.entries()
+    let clicks = rows.filter { $0.event == .viewRecordClicked }
+    try #require(clicks.count == count)
+    for click in clicks {
+        let events = rows.filter { $0.related == click.related }.map(\.event)
+        let waiting = try #require(events.firstIndex(of: .recordWaitingForPopoverClose))
+        let resumed = try #require(events.firstIndex(of: .recordOpenResumed))
+        let closed = try #require(events.firstIndex(of: .popoverDidClose))
+        let created = try #require(events.firstIndex(of: .recordTabCreated))
+        try #require(waiting < closed && closed < resumed && resumed < created, "\(events)")
+        let laidOut = try #require(events.firstIndex(of: .recordTextFirstLayoutFinished))
+        try #require(created < laidOut)
+    }
+    try #require(app.backgroundSessions.count == 3 && app.backgroundSessions.allSatisfy { $0.connected && !$0.terminalRunning })
+    try #require(online.terminalReady && !failed.connected)
+    await app.shutdown()
+}
+
+// 与工作区按钮检查共用隔离运行器模式，使用实际 AppKit 事件循环。
+@_cdecl("HostDockRecordProbeStart")
+func startRecordProbe() {
+    Task { @MainActor in
+        do { try await recordPopoverClosesBeforeWorkspaceChanges(); print("OK"); exit(0) }
+        catch { print("FAIL", error); exit(1) }
+    }
+}

@@ -120,7 +120,7 @@ struct AutomationRecordTab: View {
     var body: some View {
         record.openTrace?.mark(.recordTabBodyEntered)
         return HStack(spacing: 0) {
-            Button { app.selectTab(record.id); NSApp.keyWindow?.makeFirstResponder(nil) } label: {
+            Button { app.selectTab(record.id) } label: {
                 HStack(spacing: 7) {
                     Image(systemName: "eye")
                     Text("AI · 只读 · " + record.header.name).lineLimit(1).frame(maxWidth: 210)

@@ -19,7 +19,8 @@ struct RecordPopoverAnchor: NSViewRepresentable {
 @MainActor
 final class RecordOpenTrace: NSObject {
     let id = UUID()
-    private let recordID: UUID
+    let recordID: UUID
+    private var completion: ((Bool) -> Void)?
     private let diagnostics: DiagnosticLog
     private weak var window: NSWindow?
     private var seen: Set<DiagnosticEvent> = []
@@ -40,6 +41,29 @@ final class RecordOpenTrace: NSObject {
         diagnostics.retireAlias(id)
     }
 
+    func afterClose(_ action: @escaping (Bool) -> Void) {
+        mark(.recordWaitingForPopoverClose)
+        completion = action
+        // Some presentation styles don't send NSPopover notifications. Never open
+        // over a visible window or leave subsequent clicks permanently blocked.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+            guard let self, self.completion != nil else { return }
+            self.complete(closed: self.seen.contains(.popoverDisappeared) && self.window?.isVisible != true)
+        }
+    }
+
+    func disappeared() {
+        mark(.popoverDisappeared)
+        if !seen.contains(.popoverWillClose), window?.isVisible != true { complete(closed: true) }
+    }
+
+    private func complete(closed: Bool) {
+        guard let action = completion else { return }
+        completion = nil
+        // Leave the AppKit close callback before SwiftUI changes the workspace.
+        DispatchQueue.main.async { action(closed) }
+    }
+
     @objc private func willClose(_ notification: Notification) {
         guard let window, let popover = notification.object as? NSPopover,
               popover.contentViewController?.viewIfLoaded?.window === window else { return }
@@ -52,6 +76,7 @@ final class RecordOpenTrace: NSObject {
     @objc private func didClose(_ notification: Notification) {
         NotificationCenter.default.removeObserver(self, name: NSPopover.didCloseNotification, object: notification.object)
         mark(.popoverDidClose)
+        complete(closed: true)
     }
 
     // Observing a SwiftUI body must not publish a change or log subsequent layout passes.
