@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Apply the small, reviewed SSH/SFTP patches to the pinned Citadel checkout."""
+"""Apply the reviewed SSH/SFTP patches to the pinned dependencies."""
 import json
 import stat
+import subprocess
 from pathlib import Path
 
 root = Path(__file__).resolve().parent.parent
@@ -9,6 +10,9 @@ pins = json.loads((root / 'Package.resolved').read_text())['pins']
 citadel = next(pin for pin in pins if pin['identity'] == 'citadel')
 if citadel['state'].get('version') != '0.12.1':
     raise SystemExit('Citadel 版本变化，请先审查 LSTAT 补丁，未修改依赖。')
+nio_ssh = next(pin for pin in pins if pin['identity'] == 'swift-nio-ssh')
+if nio_ssh['state']['revision'] != 'd88989f3d3bb1dfb2a38ce4af598afbf7fc3095c':
+    raise SystemExit('swift-nio-ssh 版本变化，请先审查 RSA-SHA2 补丁，未修改依赖。')
 source = root / '.build/checkouts/Citadel/Sources/Citadel/SFTP/Client/SFTPClient.swift'
 before = '''        at filePath: String
     ) async throws -> SFTPFileAttributes {
@@ -108,22 +112,26 @@ elif text.count(new) != 4 or old in text:
     raise SystemExit('Citadel TTY 可用性与已审查基线不符。')
 print('Citadel TTY macOS 14 可用性补丁已就绪')
 
-# 保留登录超时，但等待用户核对主机指纹期间暂停；失败时关闭未返回的通道。
-import subprocess
-checkout = root / '.build/checkouts/Citadel'
-for name, relative_source in [
-    ('LoginDeadline', 'Sources/Citadel/ClientSession.swift'),
-    ('OpenSSHRounds', 'Sources/Citadel/OpenSSHKey.swift'),
+# 多文件补丁先整体校验，再应用到锁定的依赖，并恢复 SwiftPM 的文件权限。
+for dependency, name in [
+    ('Citadel', 'LoginDeadline'),
+    ('Citadel', 'OpenSSHRounds'),
+    ('swift-nio-ssh', 'RSA-SHA2'),
+    ('Citadel', 'RSA-SHA2'),
 ]:
-    patch = root / f'packaging/Citadel-{name}.patch'
+    checkout = root / '.build/checkouts' / dependency
+    patch = root / f'packaging/{dependency}-{name}.patch'
     probe = subprocess.run(['git', 'apply', '--reverse', '--check', str(patch)], cwd=checkout, capture_output=True)
     if probe.returncode == 0:
         continue
     subprocess.run(['git', 'apply', '--check', str(patch)], cwd=checkout, check=True)
-    target = checkout / relative_source
-    mode = target.stat().st_mode
+    paths = subprocess.check_output(['git', 'apply', '--numstat', '-z', str(patch)], cwd=checkout)
+    targets = [checkout / line.split('\t', 2)[2] for line in paths.decode().split('\0') if line]
+    modes = {target: target.stat().st_mode for target in targets}
     try:
-        target.chmod(mode | stat.S_IWUSR)
+        for target, mode in modes.items():
+            target.chmod(mode | stat.S_IWUSR)
         subprocess.run(['git', 'apply', str(patch)], cwd=checkout, check=True)
     finally:
-        target.chmod(mode)
+        for target, mode in modes.items():
+            target.chmod(mode)

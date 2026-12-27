@@ -1,0 +1,69 @@
+diff --git a/Sources/Citadel/Algorithms/RSA.swift b/Sources/Citadel/Algorithms/RSA.swift
+index 7fa683d..3f52fab 100644
+--- a/Sources/Citadel/Algorithms/RSA.swift
++++ b/Sources/Citadel/Algorithms/RSA.swift
+@@ -164,7 +164,7 @@ extension Insecure.RSA {
+         }
+     }
+     
+-    public final class PrivateKey: NIOSSHPrivateKeyProtocol {
++    public final class PrivateKey: NIOSSHNegotiatedUserAuthKey {
+         public static let keyPrefix = "ssh-rsa"
+         
+         // Private Exponent
+@@ -209,7 +209,31 @@ extension Insecure.RSA {
+             )
+         }
+         
++        private enum UserAuthAlgorithm: String, CaseIterable {
++            case sha512 = "rsa-sha2-512"
++            case sha256 = "rsa-sha2-256"
++            case legacy = "ssh-rsa"
++        }
++
++        public func userAuthAlgorithm(serverAlgorithms: [Substring]?) throws -> String {
++            // RFC 8332 section 3.3: legacy peers may not implement RFC 8308.
++            guard let offered = serverAlgorithms else { return UserAuthAlgorithm.legacy.rawValue }
++            guard let match = UserAuthAlgorithm.allCases.first(where: { offered.contains(Substring($0.rawValue)) }) else {
++                throw SSHClientError.unsupportedPrivateKeyAuthentication
++            }
++            return match.rawValue
++        }
++
++        public func userAuthSignature<D: DataProtocol>(for data: D, algorithm: String) throws -> NIOSSHSignatureProtocol {
++            guard let algorithm = UserAuthAlgorithm(rawValue: algorithm) else { throw CitadelError.signingError }
++            return try signature(for: data, algorithm: algorithm)
++        }
++
+         public func signature<D: DataProtocol>(for message: D) throws -> Signature {
++            try signature(for: message, algorithm: .legacy)
++        }
++
++        private func signature<D: DataProtocol>(for message: D, algorithm: UserAuthAlgorithm) throws -> Signature {
+             let context = CCryptoBoringSSL_RSA_new()
+             defer { CCryptoBoringSSL_RSA_free(context) }
+ 
+@@ -230,12 +254,19 @@ extension Insecure.RSA {
+                 throw CitadelError.signingError
+             }
+             
+-            let hash = Array(Insecure.SHA1.hash(data: message))
+-            let out = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
++            let hash: [UInt8]
++            let nid: Int32
++            switch algorithm {
++            case .sha512: (hash, nid) = (Array(SHA512.hash(data: message)), NID_sha512)
++            case .sha256: (hash, nid) = (Array(SHA256.hash(data: message)), NID_sha256)
++            case .legacy: (hash, nid) = (Array(Insecure.SHA1.hash(data: message)), NID_sha1)
++            }
++            let capacity = Int(CCryptoBoringSSL_RSA_size(context))
++            let out = UnsafeMutablePointer<UInt8>.allocate(capacity: capacity)
+             defer { out.deallocate() }
+-            var outLength: UInt32 = 4096
++            var outLength: UInt32 = 0
+             let result = CCryptoBoringSSL_RSA_sign(
+-                NID_sha1,
++                nid,
+                 hash,
+                 Int(hash.count),
+                 out,

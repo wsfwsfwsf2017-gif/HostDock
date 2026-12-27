@@ -1,0 +1,247 @@
+diff --git a/Sources/NIOSSH/Connection State Machine/SSHConnectionStateMachine.swift b/Sources/NIOSSH/Connection State Machine/SSHConnectionStateMachine.swift
+index adcd7cf..71ee52a 100644
+--- a/Sources/NIOSSH/Connection State Machine/SSHConnectionStateMachine.swift	
++++ b/Sources/NIOSSH/Connection State Machine/SSHConnectionStateMachine.swift	
+@@ -275,6 +275,11 @@ struct SSHConnectionStateMachine {
+             }
+ 
+             switch message {
++            case .extensionInfo(let algorithms) where state.role.isClient:
++                try state.userAuthStateMachine.receiveExtensionInfo(algorithms)
++                self.state = .receivedNewKeys(state)
++                return .noMessage
++
+             case .serviceRequest(let message):
+                 let result = try state.receiveServiceRequest(message)
+                 self.state = .receivedNewKeys(state)
+@@ -307,6 +312,11 @@ struct SSHConnectionStateMachine {
+             }
+ 
+             switch message {
++            case .extensionInfo(let algorithms) where state.role.isClient:
++                try state.userAuthStateMachine.receiveExtensionInfo(algorithms)
++                self.state = .userAuthentication(state)
++                return .noMessage
++
+             case .serviceRequest(let message):
+                 let result = try state.receiveServiceRequest(message)
+                 self.state = .userAuthentication(state)
+diff --git a/Sources/NIOSSH/Key Exchange/SSHKeyExchangeStateMachine.swift b/Sources/NIOSSH/Key Exchange/SSHKeyExchangeStateMachine.swift
+index 35442b8..8f66403 100644
+--- a/Sources/NIOSSH/Key Exchange/SSHKeyExchangeStateMachine.swift	
++++ b/Sources/NIOSSH/Key Exchange/SSHKeyExchangeStateMachine.swift	
+@@ -103,9 +103,14 @@ struct SSHKeyExchangeStateMachine {
+         let encryptionAlgorithms = self.supportedEncryptionAlgorithms
+         let macAlgorithms = self.supportedMacAlgorithms
+ 
++        // RFC 8308: only advertise on the initial client exchange, never negotiate it as a KEX.
++        var offered = self.role.keyExchangeAlgorithmNames
++        if self.role.isClient && self.previousSessionIdentifier == nil {
++            offered.append("ext-info-c")
++        }
+         return .init(
+             cookie: rng.randomCookie(allocator: self.allocator),
+-            keyExchangeAlgorithms: self.role.keyExchangeAlgorithmNames,
++            keyExchangeAlgorithms: offered,
+             serverHostKeyAlgorithms: self.supportedHostKeyAlgorithms,
+             encryptionAlgorithmsClientToServer: encryptionAlgorithms,
+             encryptionAlgorithmsServerToClient: encryptionAlgorithms,
+diff --git a/Sources/NIOSSH/SSHMessages.swift b/Sources/NIOSSH/SSHMessages.swift
+index 3417ed2..05a15cf 100644
+--- a/Sources/NIOSSH/SSHMessages.swift
++++ b/Sources/NIOSSH/SSHMessages.swift
+@@ -29,6 +29,7 @@ enum SSHMessage: Equatable {
+     case debug(DebugMessage)
+     case serviceRequest(ServiceRequestMessage)
+     case serviceAccept(ServiceAcceptMessage)
++    case extensionInfo(serverSignatureAlgorithms: [Substring]?)
+     case keyExchange(KeyExchangeMessage)
+     case keyExchangeInit(KeyExchangeECDHInitMessage)
+     case keyExchangeReply(KeyExchangeECDHReplyMessage)
+@@ -156,6 +157,7 @@ extension SSHMessage {
+         var username: String
+         var service: String
+         var method: Method
++        var signatureAlgorithm: String? = nil
+     }
+ 
+     struct UserAuthFailureMessage: Equatable {
+@@ -402,6 +404,22 @@ extension ByteBuffer {
+                     return nil
+                 }
+                 return .serviceAccept(message)
++            case 7: // SSH_MSG_EXT_INFO (RFC 8308)
++                guard let count = self.readInteger(as: UInt32.self) else { return nil }
++                var algorithms: [Substring]?
++                for _ in 0..<count {
++                    guard let name = self.readSSHStringAsString() else { return nil }
++                    if name == "server-sig-algs" {
++                        guard algorithms == nil, let list = self.readAlgorithms() else {
++                            throw SSHMessage.ParsingError.incorrectFormat
++                        }
++                        algorithms = list
++                    } else {
++                        // Unknown extension values are opaque binary strings.
++                        guard self.readSSHString() != nil else { return nil }
++                    }
++                }
++                return .extensionInfo(serverSignatureAlgorithms: algorithms)
+             case SSHMessage.KeyExchangeMessage.id:
+                 guard let message = self.readKeyExchangeMessage() else {
+                     return nil
+@@ -1124,6 +1142,13 @@ extension ByteBuffer {
+     mutating func writeSSHMessage(_ message: SSHMessage) -> Int {
+         var writtenBytes = 0
+         switch message {
++        case .extensionInfo(let algorithms):
++            writtenBytes += self.writeInteger(UInt8(7))
++            writtenBytes += self.writeInteger(UInt32(algorithms == nil ? 0 : 1))
++            if let algorithms = algorithms {
++                writtenBytes += self.writeSSHString("server-sig-algs".utf8)
++                writtenBytes += self.writeAlgorithms(algorithms)
++            }
+         case .version(let version):
+             writtenBytes += self.writeString(version)
+             writtenBytes += self.writeString("\r\n")
+@@ -1304,14 +1329,19 @@ extension ByteBuffer {
+         case .publicKey(.known(key: let key, signature: let signature)):
+             writtenBytes += self.writeSSHString("publickey".utf8)
+             writtenBytes += self.writeSSHBoolean(signature != nil)
+-            writtenBytes += self.writeSSHString(key.keyPrefix)
++            // RFC 8332: only the signature name changes. The public key blob stays ssh-rsa.
++            writtenBytes += self.writeSSHString(message.signatureAlgorithm?.utf8 ?? key.keyPrefix)
+             writtenBytes += self.writeCompositeSSHString { buffer in
+                 buffer.writeSSHHostKey(key)
+             }
+ 
+             if let signature = signature {
+                 writtenBytes += self.writeCompositeSSHString { buffer in
+-                    buffer.writeSSHSignature(signature)
++                    if let name = message.signatureAlgorithm, case .custom(let value) = signature.backingSignature {
++                        let prefix = buffer.writeSSHString(name.utf8)
++                        return prefix + value.write(to: &buffer)
++                    }
++                    return buffer.writeSSHSignature(signature)
+                 }
+             }
+ 
+diff --git a/Sources/NIOSSH/User Authentication/UserAuthSignablePayload.swift b/Sources/NIOSSH/User Authentication/UserAuthSignablePayload.swift
+index fce8834..2620572 100644
+--- a/Sources/NIOSSH/User Authentication/UserAuthSignablePayload.swift	
++++ b/Sources/NIOSSH/User Authentication/UserAuthSignablePayload.swift	
+@@ -32,7 +32,7 @@ import NIOCore
+ internal struct UserAuthSignablePayload {
+     private(set) var bytes: ByteBuffer
+ 
+-    init(sessionIdentifier: ByteBuffer, userName: String, serviceName: String, publicKey: NIOSSHPublicKey) {
++    init(sessionIdentifier: ByteBuffer, userName: String, serviceName: String, publicKey: NIOSSHPublicKey, signatureAlgorithm: String? = nil) {
+         // We use the session identifier as the base buffer and just append to it. We ask for 1kB because it's likely
+         // enough for this data.
+         var sessionIdentifier = sessionIdentifier
+@@ -45,7 +45,7 @@ internal struct UserAuthSignablePayload {
+         newBuffer.writeSSHString(serviceName.utf8)
+         newBuffer.writeSSHString("publickey".utf8)
+         newBuffer.writeSSHBoolean(true)
+-        newBuffer.writeSSHString(publicKey.keyPrefix)
++        newBuffer.writeSSHString(signatureAlgorithm?.utf8 ?? publicKey.keyPrefix)
+         newBuffer.writeCompositeSSHString { buffer in
+             buffer.writeSSHHostKey(publicKey)
+         }
+diff --git a/Sources/NIOSSH/User Authentication/UserAuthenticationMethod.swift b/Sources/NIOSSH/User Authentication/UserAuthenticationMethod.swift
+index 425da62..d6f138e 100644
+--- a/Sources/NIOSSH/User Authentication/UserAuthenticationMethod.swift	
++++ b/Sources/NIOSSH/User Authentication/UserAuthenticationMethod.swift	
+@@ -12,6 +12,13 @@
+ //
+ //===----------------------------------------------------------------------===//
+ import NIOCore
++import Foundation
++
++/// A custom key whose user-auth signature name can differ from its public key format.
++public protocol NIOSSHNegotiatedUserAuthKey: NIOSSHPrivateKeyProtocol {
++    func userAuthAlgorithm(serverAlgorithms: [Substring]?) throws -> String
++    func userAuthSignature<D: DataProtocol>(for data: D, algorithm: String) throws -> NIOSSHSignatureProtocol
++}
+ 
+ /// The user authentication modes available at this point in time.
+ ///
+@@ -200,20 +207,36 @@ public extension NIOSSHUserAuthenticationOffer.Offer {
+ }
+ 
+ extension SSHMessage.UserAuthRequestMessage {
+-    init(request: NIOSSHUserAuthenticationOffer, sessionID: ByteBuffer) throws {
++    init(request: NIOSSHUserAuthenticationOffer, sessionID: ByteBuffer, serverAlgorithms: [Substring]? = nil) throws {
+         // We only ever ask for the ssh-connection service.
+         self.username = request.username
+         self.service = "ssh-connection"
+ 
+         switch request.offer {
+         case .privateKey(let privateKeyRequest):
++            let signer: NIOSSHNegotiatedUserAuthKey?
++            if case .custom(let key) = privateKeyRequest.privateKey.backingKey,
++               case .custom = privateKeyRequest.publicKey.backingKey {
++                signer = key as? NIOSSHNegotiatedUserAuthKey
++            } else {
++                signer = nil
++            }
++            let algorithm = try signer?.userAuthAlgorithm(serverAlgorithms: serverAlgorithms)
++            self.signatureAlgorithm = algorithm
+             let dataToSign = UserAuthSignablePayload(
+                 sessionIdentifier: sessionID,
+                 userName: self.username,
+                 serviceName: self.service,
+-                publicKey: privateKeyRequest.publicKey
++                publicKey: privateKeyRequest.publicKey,
++                signatureAlgorithm: algorithm
+             )
+-            let signature = try privateKeyRequest.privateKey.sign(dataToSign)
++            let signature: NIOSSHSignature
++            if let signer = signer, let algorithm = algorithm {
++                let value = try signer.userAuthSignature(for: dataToSign.bytes.readableBytesView, algorithm: algorithm)
++                signature = NIOSSHSignature(backingSignature: .custom(value))
++            } else {
++                signature = try privateKeyRequest.privateKey.sign(dataToSign)
++            }
+             self.method = .publicKey(.known(key: privateKeyRequest.publicKey, signature: signature))
+         case .password(let passwordRequest):
+             self.method = .password(passwordRequest.password)
+diff --git a/Sources/NIOSSH/User Authentication/UserAuthenticationStateMachine.swift b/Sources/NIOSSH/User Authentication/UserAuthenticationStateMachine.swift
+index ff53987..b44d799 100644
+--- a/Sources/NIOSSH/User Authentication/UserAuthenticationStateMachine.swift	
++++ b/Sources/NIOSSH/User Authentication/UserAuthenticationStateMachine.swift	
+@@ -19,6 +19,22 @@ struct UserAuthenticationStateMachine {
+     private var delegate: UserAuthDelegate
+     private let loop: EventLoop
+     private var sessionID: ByteBuffer
++    private var serverSignatureAlgorithms: [Substring]?
++    private var receivedInitialExtensions = false
++
++    mutating func receiveExtensionInfo(_ algorithms: [Substring]?) throws {
++        switch self.state {
++        case .idle, .awaitingServiceAcceptance:
++            guard !receivedInitialExtensions else { throw SSHMessage.ParsingError.incorrectFormat }
++            receivedInitialExtensions = true
++            serverSignatureAlgorithms = algorithms
++        case .awaitingResponses:
++            // A second EXT_INFO may precede USERAUTH_SUCCESS. Never change an outstanding offer.
++            break
++        default:
++            throw SSHMessage.ParsingError.incorrectFormat
++        }
++    }
+     private let role: SSHConnectionRole
+ 
+     // TODO: The server SHOULD limit the number of authentication attempts the client may make.
+@@ -385,8 +401,10 @@ private extension UserAuthenticationStateMachine {
+         delegate.nextAuthenticationType(availableMethods: methods, nextChallengePromise: promise)
+ 
+         // The explicit capture list is here to force a copy of the buffer, rather than capturing self.
+-        return promise.futureResult.flatMapThrowing { [sessionID = self.sessionID] request in
+-            try request.map { try SSHMessage.UserAuthRequestMessage(request: $0, sessionID: sessionID) }
++        return promise.futureResult.flatMapThrowing { [sessionID, serverSignatureAlgorithms] request in
++            try request.map {
++                try SSHMessage.UserAuthRequestMessage(request: $0, sessionID: sessionID, serverAlgorithms: serverSignatureAlgorithms)
++            }
+         }
+     }
+ }

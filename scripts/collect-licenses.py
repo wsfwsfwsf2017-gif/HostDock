@@ -67,3 +67,9 @@ with (destination / 'README.md').open('a') as output:
 shutil.copyfile(root / 'packaging/Citadel-OpenSSHRounds.patch', destination / 'citadel/HostDock-OpenSSHRounds.patch')
 with (destination / 'README.md').open('a') as output:
     output.write('\nOpenSSH 加密私钥支持 1 至 32 轮 bcrypt。见 [补丁](citadel/HostDock-OpenSSHRounds.patch)。\n')
+
+for dependency in ('Citadel', 'swift-nio-ssh'):
+    shutil.copyfile(root / f'packaging/{dependency}-RSA-SHA2.patch',
+                    destination / dependency.lower() / 'HostDock-RSA-SHA2.patch')
+with (destination / 'README.md').open('a') as output:
+    output.write('\n## HostDock RSA 登录签名\n\n[swift-nio-ssh](swift-nio-ssh/HostDock-RSA-SHA2.patch) 读取服务器签名算法并编码认证请求，[Citadel](citadel/HostDock-RSA-SHA2.patch) 选择算法并签名。\n')

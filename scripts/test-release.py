@@ -44,6 +44,24 @@ class ReleaseChecks(unittest.TestCase):
             subprocess.run(['git', 'apply', '--reverse', str(patch_path)], cwd=tmp, check=True)
             self.assertEqual(target.read_bytes(), original)
 
+    def test_rsa_patches_apply_to_pinned_sources_and_match_build_inputs(self):
+        root = Path(__file__).resolve().parent.parent
+        for dependency in ('swift-nio-ssh', 'Citadel'):
+            with self.subTest(dependency=dependency), tempfile.TemporaryDirectory(suffix='.noindex') as tmp:
+                checkout = root / '.build/checkouts' / dependency
+                patch_path = root / f'packaging/{dependency}-RSA-SHA2.patch'
+                stats = subprocess.check_output(['git', 'apply', '--numstat', '-z', patch_path], cwd=tmp)
+                sources = [line.split('\t', 2)[2] for line in stats.decode().split('\0') if line]
+                self.assertTrue(sources)
+                for source in sources:
+                    target = Path(tmp) / source
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(subprocess.check_output(['git', 'show', 'HEAD:' + source], cwd=checkout))
+                subprocess.run(['git', 'apply', patch_path], cwd=tmp, check=True)
+                subprocess.run(['git', 'apply', '--reverse', '--check', patch_path], cwd=tmp, check=True)
+                for source in sources:
+                    self.assertEqual((Path(tmp) / source).read_bytes(), (checkout / source).read_bytes())
+
     def fixture_app(self, root, name='HostDock.app'):
         app = root / name
         (app / 'Contents/MacOS').mkdir(parents=True)
