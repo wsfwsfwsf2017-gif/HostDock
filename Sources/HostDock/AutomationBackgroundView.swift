@@ -70,7 +70,9 @@ struct AutomationBackgroundView: View {
             if let notice = controller.notice { DockNotice(text: notice) }
             if let notice = history.notice {
                 DockNotice(text: notice)
-                Button("重试保存") { Task { try? await history.flush() } }.buttonStyle(DockButtonStyle())
+                if history.canRetrySaving {
+                    Button("重试保存") { Task { try? await history.flush() } }.buttonStyle(DockButtonStyle())
+                }
             }
             if let failure = history.protectionFailure {
                 DockNotice(text: failure)
@@ -88,6 +90,7 @@ struct AutomationBackgroundView: View {
                                 }
                                 Spacer()
                                 Button("提前解除") { Task { await history.release(protection.serverKey) } }.buttonStyle(DockButtonStyle())
+                                    .disabled(history.releasing.contains(protection.serverKey))
                             }.font(.system(size: 12)).padding(12).background(DockTheme.background, in: RoundedRectangle(cornerRadius: 8))
                         }
                     }
@@ -113,11 +116,14 @@ struct AutomationBackgroundView: View {
                         ForEach(controller.currentConnections) { item in
                             switch item {
                             case .session(let session):
-                                BackgroundSessionRow(session: session, operations: controller.operations(in: session),
+                                BackgroundSessionRow(session: session, record: history.record(sessionID: session.id),
+                                    operations: controller.operations(in: session),
                                     stopping: controller.endingServers.contains(AutomationRecords.serverKey(session.profile.targetHost)),
+                                    canClear: controller.canClear(session) && !controller.clearingFinished && !controller.changing && !app.shuttingDown,
+                                    clear: { Task { await controller.clearFinishedConnections(only: session.id) } },
                                     stop: { Task { await controller.protectAndStop(session.id) } },
                                     authenticate: { openAuthentication(session.profile) },
-                                    view: { if let record = history.record(sessionID: session.id) { viewRecord(record) } })
+                                    view: viewRecord)
                             case .notice(let notice):
                                 noticeRow(notice)
                             }
@@ -125,6 +131,10 @@ struct AutomationBackgroundView: View {
                     }
                 }
             }.frame(maxHeight: 380)
+            if !showHistory && app.backgroundSessions.contains(where: { $0.connected || $0.connecting }) {
+                Text("「结束并保护」会停止同一服务器的全部 AI 连接并保护 5 分钟。")
+                    .font(.caption).foregroundStyle(DockTheme.secondary)
+            }
             if showHistory && history.records.contains(where: { !$0.active }) {
                 Button("清空已结束历史…") { clearing = true }.buttonStyle(.plain).font(.caption)
             }
@@ -166,11 +176,14 @@ struct AutomationBackgroundView: View {
 
 private struct BackgroundSessionRow: View {
     @ObservedObject var session: SessionModel
+    let record: AutomationRecord?
     let operations: [String]
     let stopping: Bool
+    let canClear: Bool
+    let clear: () -> Void
     let stop: () -> Void
     let authenticate: () -> Void
-    let view: () -> Void
+    let view: (AutomationRecord) -> Void
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top) {
@@ -180,9 +193,19 @@ private struct BackgroundSessionRow: View {
                     Text(session.status).font(.caption).foregroundStyle(session.needsAttention ? Color.orange : DockTheme.secondary)
                 }
                 Spacer()
-                Button("查看记录", action: view).buttonStyle(DockButtonStyle())
-                Button(stopping ? "结束中…" : "结束并保护", action: stop).buttonStyle(DockButtonStyle()).disabled(session.disconnecting || stopping)
-                    .help("停止此服务器的全部 AI 连接并保护 5 分钟")
+                if let record {
+                    Button("查看记录") { view(record) }.buttonStyle(DockButtonStyle())
+                } else {
+                    Text("记录已删除").font(.caption).foregroundStyle(DockTheme.secondary)
+                }
+                if session.connected || session.connecting || stopping {
+                    Button(stopping ? "结束中…" : "结束并保护", action: stop).buttonStyle(DockButtonStyle())
+                        .disabled(session.disconnecting || stopping)
+                        .help("停止此服务器的全部 AI 连接并保护 5 分钟，人工连接继续运行")
+                } else if canClear {
+                    Button("清理", action: clear).buttonStyle(DockButtonStyle())
+                        .help("仅移除此行，保留历史记录和其他连接")
+                }
             }
             if !operations.isEmpty { Text(operations.joined(separator: " · ")).font(.system(size: 11, design: .monospaced)).foregroundStyle(DockTheme.secondary) }
             if let request = session.hostTrustRequest { HostTrustCard(request: request, trust: session.trustHost) }

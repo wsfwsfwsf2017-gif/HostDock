@@ -1,6 +1,6 @@
 import AppKit
 import Foundation
-import HostDockCore
+@testable import HostDockCore
 import SwiftUI
 import Testing
 @testable import HostDock
@@ -303,4 +303,17 @@ func renderFileQueueInBothAppearances() async throws {
     }
     await gate.open(); try await first.value; try await second.value; try await third.value
     await app.shutdown()
+}
+
+@MainActor
+@Test(.enabled(if: ProcessInfo.processInfo.environment["HOSTDOCK_RENDER_CHECK"] == "1"))
+func renderChangedFingerprintInBothAppearances() async throws {
+    _ = NSApplication.shared
+    let challenge = HostKeyChallenge(host: "test.example", port: 22, algorithm: "ssh-ed25519",
+        fingerprint: "SHA256:newFake1234567890abcdefghijklmnopqrstuvwxyz")
+    let request = HostTrustRequest(challenge: challenge, previous: "SHA256:oldFake1234567890abcdefghijklmnopqrstuvwxyz")
+    for dark in [false, true] {
+        try await renderView(HostTrustCard(request: request, trust: {}).padding(12),
+            name: "fingerprint-\(dark ? "dark" : "light")", dark: dark, size: NSSize(width: 470, height: 242))
+    }
 }

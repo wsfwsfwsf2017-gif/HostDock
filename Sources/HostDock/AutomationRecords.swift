@@ -192,6 +192,7 @@ final class AutomationRecord: ObservableObject, Identifiable {
 final class AutomationRecords: ObservableObject {
     @Published private(set) var records: [AutomationRecord] = []
     @Published private(set) var protections: [AutomationProtection] = []
+    @Published private(set) var releasing: Set<String> = []
     @Published private(set) var notice: String?
     @Published private(set) var protectionFailure: String?
     private let storage: any AutomationRecordStorage
@@ -207,6 +208,7 @@ final class AutomationRecords: ObservableObject {
     private var writer: Task<Void, Never>?
     private var pending: [(UUID, AutomationRecordWrite)] = []
     private var writeFailure: Error?
+    var canRetrySaving: Bool { writeFailure != nil }
     private var protectionRevision = 0
     init(storage: any AutomationRecordStorage = FileAutomationRecordStorage(), now: @escaping () -> Date = Date.init,
          recordLimit: Int = 20 * 1024 * 1024, totalLimit: Int = 200 * 1024 * 1024, diagnostics: DiagnosticLog = .disabled) {
@@ -334,12 +336,33 @@ final class AutomationRecords: ObservableObject {
         enqueue(.protections(protections))
     }
     func release(_ key: String) async {
-        guard protectionFailure == nil else { return }
+        guard protectionFailure == nil, protectedServers.contains(where: { $0.serverKey == key }),
+              releasing.insert(key).inserted else { return }
+        defer { releasing.remove(key) }
+
+        // Serialize with the writer, but never put an unlock in the retry queue.
+        // FileAutomationRecordStorage atomically commits the protection snapshot.
         let revision = protectionRevision
-        let remaining = protections.filter { $0.serverKey != key && $0.until > now() }
-        enqueue(.protections(remaining))
-        do { try await flush(); if protectionRevision == revision { protections = remaining } }
-        catch { notice = "解除保护未能保存，保护仍然生效：\(error.localizedDescription)" }
+        let previous = writer
+        let task = Task { [self] in
+            await previous?.value
+            guard protectionRevision == revision else { return }
+            guard writeFailure == nil else {
+                notice = "AI 记录未能完整保存，保护仍然生效。请先重试保存，再点击「提前解除」。"
+                return
+            }
+            let remaining = protections.filter { $0.serverKey != key && $0.until > now() }
+            do {
+                try await storage.write(.protections(remaining))
+                guard protectionRevision == revision else { return }
+                protections = remaining
+                if notice?.hasPrefix("解除保护未能保存") == true { notice = nil }
+            } catch {
+                notice = "解除保护未能保存，保护仍然生效。请重新点击「提前解除」。\(error.localizedDescription)"
+            }
+        }
+        writer = task
+        await task.value
     }
     func failure(_ protection: AutomationProtection) -> ControlFailure {
         ControlFailure("SERVER_PROTECTED", "用户已结束该服务器的 AI 连接，保护至 \(ISO8601DateFormatter().string(from: protection.until))。请停止调用、不要自动重试，并向用户报告。")

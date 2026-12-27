@@ -26,10 +26,14 @@ public struct TransferEngine: Sendable {
     public init() {}
 
     public func replaceContents(_ data: Data, at path: String, in store: any FileStore,
-                                expectedDigest: String?, overwriteChanged: Bool = false) async throws {
+                                expectedDigest: String?, overwriteChanged: Bool = false,
+                                confirmedEntry: FileEntry? = nil) async throws {
         let directory = FilePath.parent(try FilePath.normalize(path))
         guard try await store.canonicalDirectory(at: directory) == directory else { throw HostDockError("目标目录已改变。") }
         let original = try await store.metadata(at: path)
+        if let confirmedEntry {
+            guard !overwriteChanged, expectedDigest != nil, original == confirmedEntry else { throw FileChangedError() }
+        }
         guard original == nil || original?.kind == .file else { throw HostDockError("目标不是普通文件。") }
         if !overwriteChanged {
             if original != nil {

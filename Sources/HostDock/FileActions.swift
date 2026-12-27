@@ -42,7 +42,7 @@ final class FileActions: NSObject {
         menu.autoenablesItems = false
         let ready = session.connected && browser.directoryReady && !session.disconnecting
         let one = entries.count == 1 ? entries.first : nil
-        let folder = one?.kind == .directory ? one!.path : directory
+        let folder = Self.destination(for: entries, in: directory)
         let generation = session.connectionGeneration
         func add(_ title: String, enabled: Bool = true, _ operation: @escaping () async throws -> Void) {
             let item = NSMenuItem(title: title, action: #selector(invoke(_:)), keyEquivalent: "")
@@ -93,8 +93,14 @@ final class FileActions: NSObject {
         return menu
     }
 
+    static func destination(for entries: [FileEntry], in directory: String) -> String {
+        guard entries.count == 1, let only = entries.first, only.kind == .directory else { return directory }
+        return only.path
+    }
     var canPaste: Bool {
-        guard let item = FileClipboard.shared.item else { return false }
+        guard browser.directoryReady, session.connected, !session.disconnecting,
+              let item = FileClipboard.shared.item, !item.entries.isEmpty else { return false }
+        if item.remote && (!item.session.connected || item.generation != item.session.connectionGeneration) { return false }
         return (!item.remote && !remote) || item.session === session
     }
     func putClipboard(_ entries: [FileEntry], cut: Bool) throws {
@@ -103,10 +109,13 @@ final class FileActions: NSObject {
                                          store: store, entries: FilePath.topLevelSelection(entries), remote: remote, cut: cut)
     }
     func paste(directory: String) async throws {
-        guard canPaste, let item = FileClipboard.shared.item else { throw HostDockError("暂不支持跨服务器粘贴。") }
+        guard let item = FileClipboard.shared.item, browser.directoryReady, session.connected, !session.disconnecting else {
+            throw HostDockError("当前目录尚未就绪或没有可粘贴的项目。")
+        }
         if item.remote && (!item.session.connected || item.generation != item.session.connectionGeneration) {
             throw HostDockError("来源会话已重连或关闭，请重新复制。")
         }
+        guard canPaste else { throw HostDockError("暂不支持跨服务器粘贴。") }
         try await copy(item.entries, source: item.store, sourceRemote: item.remote,
                        toRemote: remote, directory: directory, cut: item.cut)
         if item.cut && FileClipboard.shared.item?.id == item.id { FileClipboard.shared.item = nil }
@@ -146,7 +155,9 @@ final class FileActions: NSObject {
                     try await FileOperations.verify(entry, from: from, at: target, in: destination)
                 }
                 try Task.checkCancellation()
-                try await FileOperations.remove(entries, in: from)
+                try await FileOperations.remove(entries, in: from) { path, finished in
+                    if finished { await session.fileQueue.recordRemoval(path) }
+                }
             }
         }
     }
@@ -191,10 +202,13 @@ final class FileActions: NSObject {
                 })
             }
             else {
+                if entries.count > 1 {
+                    for entry in entries { try await FileOperations.validateRemoval(entry, in: store) }
+                }
                 for entry in entries {
-                    try Task.checkCancellation()
-                    guard entry.path != "/" else { throw HostDockError("不能删除根目录。") }
+                    try await FileOperations.validateRemoval(entry, in: store)
                     try FileManager.default.trashItem(at: URL(fileURLWithPath: entry.path), resultingItemURL: nil)
+                    await session.recordDeletion(path: entry.path, finished: true)
                 }
             }
         }

@@ -74,3 +74,36 @@ func rsaPEMAndEncryptedOpenSSHUseExistingImporterWithoutPersistingSecrets(rounds
         #expect(throws: SSHConnectionFailure.keyFormat) { try SSHAuthentication.rsaKey(path: damaged.path, passphrase: nil).method(username: "test") }
     }
 }
+
+@Test func deletionChecksWholeSelectionBeforeRemovingAnyFile() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = LocalFileStore()
+    let a = root.appendingPathComponent("a"), b = root.appendingPathComponent("b")
+    for file in [a, b] { try Data("original".utf8).write(to: file) }
+    let selection = try await store.list(at: root.path)
+    try Data("new contents".utf8).write(to: b)
+    await #expect(throws: HostDockError.self) { try await FileOperations.remove(selection, in: store) }
+    #expect(FileManager.default.fileExists(atPath: a.path))
+    #expect(try Data(contentsOf: b) == Data("new contents".utf8))
+}
+
+@Test func deletionRechecksEachEntryAfterEarlierRemoval() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = LocalFileStore()
+    let a = root.appendingPathComponent("a"), b = root.appendingPathComponent("b")
+    for file in [a, b] { try Data("original".utf8).write(to: file) }
+    let selection = try await store.list(at: root.path)
+    await #expect(throws: HostDockError.self) {
+        try await FileOperations.remove(selection, in: store) { path, finished in
+            if finished && path == a.path {
+                try? FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 100)], ofItemAtPath: b.path)
+            }
+        }
+    }
+    #expect(!FileManager.default.fileExists(atPath: a.path))
+    #expect(try Data(contentsOf: b) == Data("original".utf8))
+}

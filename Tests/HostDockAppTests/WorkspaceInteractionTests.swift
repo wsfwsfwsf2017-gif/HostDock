@@ -53,6 +53,113 @@ private func interactionWindow(app: AppModel) -> NSWindow {
     return window
 }
 
+// 仅在明确要求前台检查时激活隔离测试窗口。通常不抢走正在使用的应用的焦点。
+@MainActor
+private func presentForInteraction(_ window: NSWindow, otherwiseOrderBack: Bool) {
+    if ProcessInfo.processInfo.environment["HOSTDOCK_INTERACTION_FRONT"] == "1" {
+        NSApp.setActivationPolicy(.accessory)
+        NSApp.activate()
+        window.makeKeyAndOrderFront(nil)
+    } else if otherwiseOrderBack {
+        NSApp.setActivationPolicy(.accessory)
+        window.orderBack(nil)
+    }
+}
+
+// 仅在独立 AppKit 事件循环中检查。需要手动拖动或由外部驱动投递真实鼠标事件。
+@MainActor
+@Test(.enabled(if: ProcessInfo.processInfo.environment["HOSTDOCK_SIDEBAR_DRAG_CHECK"] == "1"))
+func savedSidebarDragsUseHandleNameAndFilteredRows() async throws {
+    let fixture = try SessionFixture(); defer { fixture.clean() }
+    let credentials = MemoryCredentialStore()
+    let profiles = (1...5).map { index in
+        var profile = sampleProfile(index)
+        profile.localStartDirectory = fixture.root.path
+        profile.lastValidatedAt = Date()
+        if !index.isMultiple(of: 2) { profile.name = "筛选 " + profile.name }
+        return profile
+    }
+    for profile in profiles { try await credentials.save("synthetic", account: profile.credentialAccount) }
+    let storage = MemoryConnectionStorage(ConnectionDocument(profiles: profiles))
+    let app = fixture.app(transports: [FakeSessionConnection(home: fixture.remote(0))], storage: storage, credentials: credentials)
+    await app.refreshSavedConnections()
+    let window = interactionWindow(app: app); defer { window.close() }
+    presentForInteraction(window, otherwiseOrderBack: false)
+    try await waitUntil { window.isKeyWindow && !recordButtons("已保存", in: window).isEmpty }
+    try #require(press(try modeButton("已保存", in: window)))
+    try await Task.sleep(for: .milliseconds(300))
+    let table = try #require(elements(window.contentView!).compactMap { $0 as? NSTableView }.first { $0.numberOfRows == 5 })
+    var received = [NSEvent.EventType]()
+    var pressedRow: Int?
+    let monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]) { event in
+        if event.window === window {
+            received.append(event.type)
+            if event.type == .leftMouseDown { pressedRow = table.row(at: table.convert(event.locationInWindow, from: nil)) }
+        }
+        return event
+    }
+    defer { if let monitor { NSEvent.removeMonitor(monitor) } }
+    func drag(handle: Bool, upward: Bool, filtered: Bool) async throws -> Bool {
+        let row = table.rect(ofRow: upward ? 2 : 0)
+        let target = table.rect(ofRow: upward ? 0 : 2)
+        let x = handle ? row.maxX - 16 : row.minX + 82
+        let y = upward ? target.minY + 4 : target.maxY - 4
+        let start = table.convert(NSPoint(x: x, y: row.midY), to: nil)
+        let end = table.convert(NSPoint(x: x, y: y), to: nil)
+        let before = app.savedProfiles
+        received.removeAll()
+        pressedRow = nil
+        try #require(window.isKeyWindow)
+        let hit = try #require(window.contentView?.hitTest(start))
+        let startRow = table.row(at: table.convert(start, from: nil))
+        let endRow = table.row(at: table.convert(end, from: nil))
+        try #require(startRow == (upward ? 2 : 0) && endRow == (upward ? 0 : 2))
+        let dragBoard = NSPasteboard(name: .drag)
+        let revision = dragBoard.changeCount
+        // 输出主显示器左上角为原点的坐标，由前台运行器按步骤执行真实手势。
+        let top = try #require(NSScreen.screens.first).frame.maxY
+        let source = window.convertPoint(toScreen: start), destination = window.convertPoint(toScreen: end)
+        let points = [source.x, top - source.y, destination.x, top - destination.y].map { String(Int($0.rounded())) }
+        FileHandle.standardOutput.write(Data(("DRAG_READY " + points.joined(separator: " ") + "\n").utf8))
+        for _ in 0..<70 {
+            if app.savedProfiles != before || received.contains(.leftMouseUp) { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try await Task.sleep(for: .milliseconds(350))
+        let after = app.savedProfiles
+        let orderNumbers = after.map { item in profiles.firstIndex(where: { $0.id == item.id }).map { $0 + 1 } ?? -1 }
+        print("SAVED_DRAG", handle ? "handle" : "name", filtered ? "filtered" : "all", orderNumbers,
+              "hit", type(of: hit), "rows", startRow, endRow, "pressed", pressedRow ?? -1,
+              "dragBoardChanged", revision != dragBoard.changeCount, "events", received.map(\.rawValue))
+        try #require(app.sessions.isEmpty && !app.connectionPickerPresented)
+        let indices = before.indices.filter { !filtered || before[$0].name.contains("筛选") }
+        var expected = before
+        let order = upward ? [2, 0, 1] : [1, 2, 0]
+        for (index, source) in order.enumerated() { expected[indices[index]] = before[indices[source]] }
+        // catalog.profiles 供按名称排序的选择器使用。侧栏对应的是原始文档顺序和认证筛选后的 savedProfiles。
+        let restarted = fixture.app(transports: [], storage: storage, credentials: credentials)
+        await restarted.refreshSavedConnections()
+        let persisted = restarted.catalog.document.profiles == expected && restarted.savedProfiles == expected
+        await restarted.shutdown()
+        return pressedRow == startRow && after == expected && persisted
+    }
+    let handle = try await drag(handle: true, upward: false, filtered: false)
+    let name = try await drag(handle: false, upward: true, filtered: false)
+    let search = try #require(elements(window.contentView!).compactMap { $0 as? NSTextField }.first { $0.isEditable })
+    try #require(window.makeFirstResponder(search))
+    let editor = try #require(window.firstResponder as? NSTextView)
+    editor.insertText("筛选", replacementRange: editor.selectedRange())
+    try await waitUntil { table.numberOfRows == 3 }
+    let filtered = try await drag(handle: true, upward: false, filtered: true)
+    let first = try #require(app.savedProfiles.first { $0.name.contains("筛选") })
+    let row = table.rect(ofRow: 0)
+    try clickWorkspacePoint(table.convert(NSPoint(x: row.minX + 82, y: row.midY), to: nil), in: window)
+    try await Task.sleep(for: .milliseconds(350))
+    try #require(app.sessions.count == 1 && app.selectedSession?.profile.id == first.id)
+    await app.shutdown()
+    try #require(handle && name && filtered)
+}
+
 @MainActor
 @Test(.enabled(if: ProcessInfo.processInfo.environment["HOSTDOCK_INTERACTION_CHECK"] == "1"))
 func workspaceModeButtonsSwitchTheRealSessionOnceAndKeepBothFileTrees() async throws {
@@ -62,6 +169,10 @@ func workspaceModeButtonsSwitchTheRealSessionOnceAndKeepBothFileTrees() async th
     let session = try app.connect(profile: fixture.profiles[0], password: "synthetic", rememberPassword: false)
     try await waitUntil { session.terminalReady }
     let window = interactionWindow(app: app); defer { window.close() }
+    presentForInteraction(window, otherwiseOrderBack: false)
+    if ProcessInfo.processInfo.environment["HOSTDOCK_INTERACTION_FRONT"] == "1" {
+        try await waitUntil { window.isKeyWindow && !recordButtons("文件传输", in: window).isEmpty }
+    }
     try await checkModeLayouts(app: app, session: session, transport: transport, window: window)
     await app.shutdown()
 }
@@ -175,6 +286,10 @@ private func recordButtons(_ label: String, in window: NSWindow) -> [NSObject] {
 @MainActor
 @Test(.enabled(if: ProcessInfo.processInfo.environment["HOSTDOCK_RECORD_POPOVER_CHECK"] != nil))
 func recordPopoverClosesBeforeWorkspaceChanges() async throws {
+    func waitForRecordStep(_ name: String, _ ready: () -> Bool) async throws {
+        do { try await waitUntil(ready) }
+        catch { throw HostDockError("记录窗口测试在 \(name) 阶段超时。") }
+    }
     let count = Int(ProcessInfo.processInfo.environment["HOSTDOCK_RECORD_POPOVER_CHECK"] ?? "") ?? 1
     let fixture = try SessionFixture(); defer { fixture.clean() }
     let diagnostics = try DiagnosticFixture(); defer { diagnostics.clean() }
@@ -182,7 +297,9 @@ func recordPopoverClosesBeforeWorkspaceChanges() async throws {
     let transports = [FakeSessionConnection(home: fixture.remote(0), failure: .network)]
         + (0..<4).map { _ in FakeSessionConnection(home: fixture.remote(1)) }
     let credentials = MemoryCredentialStore()
-    let app = fixture.app(transports: transports, credentials: credentials, diagnostics: log)
+    let recordStorage = ControlledRecordStorage(directory: fixture.root.appendingPathComponent("records"))
+    let app = fixture.app(transports: transports, credentials: credentials,
+                          automationRecords: AutomationRecords(storage: recordStorage, diagnostics: log), diagnostics: log)
     let failed = try app.connect(profile: fixture.profiles[0], password: "synthetic", rememberPassword: false)
     let online = try app.connect(profile: fixture.profiles[1], password: "synthetic", rememberPassword: false)
     let history = app.automationRecords
@@ -198,14 +315,13 @@ func recordPopoverClosesBeforeWorkspaceChanges() async throws {
         try await credentials.save("synthetic", account: profile.credentialAccount)
         try app.connectBackground(profile: profile)
     }
-    try await waitUntil { failed.connectionError != nil && online.terminalReady && app.backgroundSessions.allSatisfy(\.connected) }
+    try await waitForRecordStep("connect") { failed.connectionError != nil && online.terminalReady && app.backgroundSessions.allSatisfy(\.connected) }
     let target = try #require(history.record(sessionID: app.backgroundSessions[1].id))
     history.emit(target, kind: .result, title: "synthetic")
     let old = history.begin(profile: sampleProfile(4), sessionID: UUID())
     history.end(sessionID: try #require(old.header.sessionID), reason: "测试结束")
-    NSApp.setActivationPolicy(.accessory)
     let window = interactionWindow(app: app); defer { window.close() }
-    window.orderBack(nil)
+    presentForInteraction(window, otherwiseOrderBack: true)
     let output = Task { @MainActor in
         while !Task.isCancelled {
             await transports[1].emit("synthetic\r\n")
@@ -215,15 +331,16 @@ func recordPopoverClosesBeforeWorkspaceChanges() async throws {
     }
     defer { output.cancel() }
     for iteration in 0..<count {
+        await recordStorage.delayEvents(!iteration.isMultiple(of: 2))
         let layout = WorkspaceLayout.allCases[iteration % WorkspaceLayout.allCases.count]
         app.setLayout(layout)
         app.selectTab(online.id)
         try await Task.sleep(for: .milliseconds(100))
-        try await waitUntil { !recordButtons("AI 后台", in: window).isEmpty }
+        try await waitForRecordStep("toolbar") { !recordButtons("AI 后台", in: window).isEmpty }
         let button = try #require(recordButtons("AI 后台", in: window).first)
         try #require(press(button))
         var popover: NSWindow?
-        try await waitUntil {
+        try await waitForRecordStep("panel") {
             popover = NSApp.windows.first { $0 !== window && $0.isVisible && recordButtons("查看记录", in: $0).count == 3 }
             return popover != nil
         }
@@ -231,21 +348,21 @@ func recordPopoverClosesBeforeWorkspaceChanges() async throws {
         let historical = iteration % 5 == 4
         if historical {
             try #require(press(try modeButton("历史记录", in: panel)))
-            try await waitUntil { recordButtons("查看记录", in: panel).count == 1 }
+            try await waitForRecordStep("history") { recordButtons("查看记录", in: panel).count == 1 }
         }
         let record = historical ? old : target
         let buttons = recordButtons("查看记录", in: panel)
         let view = buttons[historical ? 0 : 1]
         try #require(press(view))
         if iteration.isMultiple(of: 4) { _ = press(view) }
-        try await waitUntil { !panel.isVisible && app.selectedRecord === record && record.loaded && !record.loading }
+        try await waitForRecordStep("open") { !panel.isVisible && app.selectedRecord === record && record.loaded && !record.loading }
         try await Task.sleep(for: .milliseconds(70))
         try #require(app.recordTabs.count == 1 && app.workspace.layout == layout)
         try #require(!record.events.isEmpty)
         app.selectTab(online.id)
         try await Task.sleep(for: .milliseconds(35))
         try #require(press(try modeButton("关闭 AI 记录查看", in: window)))
-        try await waitUntil { app.workspaceTabIDs.count == 2 }
+        try await waitForRecordStep("close") { app.workspaceTabIDs.count == 2 }
     }
     output.cancel()
     log.flush()

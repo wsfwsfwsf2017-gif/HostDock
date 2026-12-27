@@ -216,14 +216,11 @@ final class SessionModel: ObservableObject, Identifiable {
                     }
                 }
                 do {
+                    // A one-off login may share the saved profile ID. Only an explicit
+                    // edit of the saved profile may forget its existing credentials.
                     if origin == .interactive && (rememberPassword || validationOnly) {
                         self.profile = try await persistAuthentication(profile: profile, access: access, secret: secret,
                             reusedAccount: reusedAccount, token: token, validationOnly: validationOnly)
-                    } else if origin == .interactive, var old = catalog.profiles.first(where: { $0.id == profile.id && $0.credentialAccount == profile.credentialAccount }) {
-                        try await credentials.remove(account: old.credentialAccount)
-                        old.lastValidatedAt = nil; old.rememberPassword = false
-                        try catalog.save(old)
-                        self.profile = old
                     }
                 } catch {
                     if validationOnly { throw error }
@@ -499,8 +496,45 @@ final class SessionModel: ObservableObject, Identifiable {
         onConnectionLost?()
     }
 
+    private var confirmingDisconnect = false
+
     func disconnect() {
-        guard !disconnecting else { return }
+        requestDisconnect { count, finish in
+            let alert = NSAlert()
+            alert.messageText = "断开“\(profile.name)”并取消 \(count) 项文件操作？"
+            alert.informativeText = "正在执行和排队的操作将取消。已完成的操作不会撤销，连接标签会保留。"
+            alert.addButton(withTitle: "保持连接")
+            alert.addButton(withTitle: "取消操作并断开").hasDestructiveAction = true
+            if let window = NSApp.keyWindow {
+                alert.beginSheetModal(for: window) { finish($0 == .alertSecondButtonReturn) }
+            } else {
+                finish(alert.runModal() == .alertSecondButtonReturn)
+            }
+        }
+    }
+
+    func requestDisconnect(confirm: (Int, @escaping @MainActor (Bool) -> Void) -> Void) {
+        guard !disconnecting, !confirmingDisconnect else { return }
+        if origin == .interactive, fileQueue.hasWork {
+            let token = session
+            let pending = Set(fileQueue.jobs.filter { !$0.state.finished }.map(\.id))
+            confirmingDisconnect = true
+            confirm(pending.count) { [weak self] accepted in
+                guard let self else { return }
+                self.confirmingDisconnect = false
+                guard accepted, self.session == token, !self.disconnecting else { return }
+                guard self.fileQueue.jobs.allSatisfy({ $0.state.finished || pending.contains($0.id) }) else {
+                    self.remote.report(HostDockError("已有新的文件操作，请重新确认断开。"))
+                    return
+                }
+                self.beginDisconnect()
+            }
+            return
+        }
+        beginDisconnect()
+    }
+
+    private func beginDisconnect() {
         disconnecting = true
         Task { await shutdown(); disconnecting = false }
     }
@@ -710,7 +744,7 @@ final class SessionModel: ObservableObject, Identifiable {
     }
 
     func recordDeletion(path: String, finished: Bool) {
-        if finished { completed += 1 }
+        if finished { completed += 1; fileQueue.recordRemoval(path) }
         fileQueue.update(detail: "已完成 \(completed) 项 · " + (finished ? "已删除 " : "等待服务器确认 · ") + URL(fileURLWithPath: path).lastPathComponent)
     }
 

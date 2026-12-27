@@ -112,15 +112,21 @@ private struct FileOutline: NSViewRepresentable {
             guard let coordinator, let actions = coordinator.actions else { return nil }
             return actions.menu(entries: coordinator.model.selectedEntries, directory: coordinator.model.path, window: outline.window)
         }
+        outline.canPaste = { [weak coordinator = context.coordinator] in coordinator?.actions?.canPaste == true }
         outline.fileKey = { [weak coordinator = context.coordinator] command in
-            guard let coordinator, let actions = coordinator.actions else { return }
+            guard let coordinator, let actions = coordinator.actions, coordinator.model.directoryReady,
+                  command != "v" || actions.canPaste else { return }
             actions.window = coordinator.outline?.window
+            let entries = coordinator.model.selectedEntries
+            let directory = FileActions.destination(for: entries, in: coordinator.model.path)
+            let generation = actions.session.connectionGeneration
             Task { @MainActor in
+                guard generation == actions.session.connectionGeneration else { return }
                 do {
                     switch command {
-                    case "c": try actions.putClipboard(coordinator.model.selectedEntries, cut: false)
-                    case "x": try actions.putClipboard(coordinator.model.selectedEntries, cut: true)
-                    case "v": try await actions.paste(directory: coordinator.model.path)
+                    case "c": try actions.putClipboard(entries, cut: false)
+                    case "x": try actions.putClipboard(entries, cut: true)
+                    case "v": try await actions.paste(directory: directory)
                     default: break
                     }
                 } catch { coordinator.model.report(error) }
@@ -175,15 +181,16 @@ private struct FileOutline: NSViewRepresentable {
         let sameDirectory = coordinator.directoryID == model.directoryID
         coordinator.revision = model.revision
         coordinator.directoryID = model.directoryID
-        var expanded = model.expandedPaths
-        for row in 0..<outline.numberOfRows where sameDirectory {
-            if let node = outline.item(atRow: row) as? FileNode, outline.isItemExpanded(node) {
-                expanded.insert(node.entry.path)
-            }
-        }
+        let expanded = model.expandedPaths
         let selection = model.selection
         let origin = firstLoad || !sameDirectory ? model.scrollOrigin : scroll.contentView.bounds.origin
         coordinator.reloading = true
+        // 清空长列表前先移除旧偏移，避免 AppKit 在空列表和新列表间沿用弹性滚动位置。
+        if !firstLoad && !sameDirectory {
+            let clip = scroll.contentView
+            clip.scroll(to: NSPoint(x: -clip.contentInsets.left, y: -clip.contentInsets.top))
+            scroll.reflectScrolledClipView(clip)
+        }
         outline.reloadData()
         func restore(_ nodes: [FileNode]) {
             for node in nodes where expanded.contains(node.entry.path) {
@@ -321,9 +328,15 @@ private final class FileCellView: NSTableCellView {
     }
 }
 
-private final class ActionOutline: NSOutlineView {
+private final class ActionOutline: NSOutlineView, NSMenuItemValidation {
     var makeMenu: ((NSOutlineView) -> NSMenu?)?
     var fileKey: ((String) -> Void)?
+    var canPaste: (() -> Bool)?
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(paste(_:)) { return canPaste?() == true }
+        if menuItem.action == #selector(copy(_:)) || menuItem.action == #selector(cut(_:)) { return numberOfSelectedRows > 0 }
+        return true
+    }
     override func layout() {
         super.layout()
         updateColumnVisibility(width: enclosingScrollView?.contentSize.width ?? bounds.width)

@@ -21,6 +21,15 @@ private func contrast(_ foreground: NSColor, _ background: NSColor) -> CGFloat {
 @Suite(.serialized)
 @MainActor
 struct AppearanceTests {
+    @Test func previousFingerprintIsReadableInBothAppearances() throws {
+        for name in [NSAppearance.Name.aqua, .darkAqua] {
+            let appearance = try #require(NSAppearance(named: name))
+            appearance.performAsCurrentDrawingAppearance {
+                #expect(contrast(DockTheme.warningTextNS, DockTheme.backgroundNS) >= 4.5)
+            }
+        }
+    }
+
     @Test func ansiPaletteIsReadableAndSurvivesResetWithoutChangingTerminalState() throws {
         _ = NSApplication.shared
         let previous = NSApp.appearance

@@ -456,14 +456,23 @@ struct HostTrustCard: View {
                 .font(.system(size: 13, weight: .semibold))
             Text("\(request.challenge.host):\(request.challenge.port) · \(request.challenge.algorithm)")
                 .font(.system(size: 11)).foregroundStyle(DockTheme.secondary)
-            Text(request.challenge.fingerprint).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
             if let previous = request.previous {
-                Text("此前：\(previous)").font(.system(size: 10, design: .monospaced)).foregroundStyle(.orange)
+                fingerprint("当前", request.challenge.fingerprint).foregroundStyle(DockTheme.text)
+                fingerprint("此前", previous).foregroundStyle(Color(nsColor: DockTheme.warningTextNS))
+            } else {
+                Text(request.challenge.fingerprint).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
             }
             Button("核对后信任", action: trust).buttonStyle(DockButtonStyle(prominent: true))
         }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
             .background(DockTheme.background, in: RoundedRectangle(cornerRadius: 10))
             .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(DockTheme.accent.opacity(0.5)))
+    }
+
+    private func fingerprint(_ label: String, _ value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(label).fixedSize()
+            Text(value).textSelection(.enabled).lineLimit(nil)
+        }.font(.system(size: 11, design: .monospaced))
     }
 }
 

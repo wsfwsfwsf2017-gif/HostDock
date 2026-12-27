@@ -68,7 +68,7 @@ final class AutomationController: ObservableObject {
         }
     }
 
-    private func canClear(_ session: SessionModel) -> Bool {
+    func canClear(_ session: SessionModel) -> Bool {
         !session.connected && !session.busy && !session.needsAuthentication && session.hostTrustRequest == nil
             && session.conflictRequest == nil && !session.waitingForTarget && !session.fileQueue.paused
             && session.automationRequests == 0 && operations(in: session).isEmpty
@@ -80,12 +80,12 @@ final class AutomationController: ObservableObject {
         return connectionNotices.contains { !$0.needsAuthentication } || app.backgroundSessions.contains(where: { canClear($0) })
     }
 
-    func clearFinishedConnections() async {
+    func clearFinishedConnections(only sessionID: UUID? = nil) async {
         guard canClearFinished, let app else { return }
         clearingFinished = true
         defer { clearingFinished = false }
-        connectionNotices.removeAll { !$0.needsAuthentication }
-        let candidates = app.backgroundSessions.filter { canClear($0) }
+        if sessionID == nil { connectionNotices.removeAll { !$0.needsAuthentication } }
+        let candidates = app.backgroundSessions.filter { (sessionID == nil || $0.id == sessionID) && canClear($0) }
         for session in candidates {
             guard !app.shuttingDown, !changing else { return }
             if canClear(session), app.backgroundSessions.contains(where: { $0.id == session.id }) {
@@ -144,7 +144,8 @@ final class AutomationController: ObservableObject {
     }
 
     func protectAndStop(_ id: UUID) async {
-        guard let app, let selected = app.backgroundSessions.first(where: { $0.id == id }) else { return }
+        guard let app, let selected = app.backgroundSessions.first(where: { $0.id == id }),
+              selected.connected || selected.connecting, !selected.disconnecting else { return }
         let key = AutomationRecords.serverKey(selected.profile.targetHost)
         guard !endingServers.contains(key) else { return }
         endingServers.insert(key)
@@ -426,6 +427,7 @@ struct AutomationSettingsView: View {
                 .font(.system(size: 12)).foregroundStyle(DockTheme.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             if let notice = controller.notice { DockNotice(text: notice) }
-        }.padding(26).frame(width: 560).background(DockTheme.surface).foregroundStyle(DockTheme.text).tint(DockTheme.accent)
+        }.padding(26).frame(maxWidth: .infinity, alignment: .leading)
+            .background(DockTheme.surface).foregroundStyle(DockTheme.text).tint(DockTheme.accent)
     }
 }

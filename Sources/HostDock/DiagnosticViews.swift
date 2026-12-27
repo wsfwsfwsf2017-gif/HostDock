@@ -68,6 +68,14 @@ extension DiagnosticLog {
     }
 }
 
+extension DiagnosticStatus {
+    var recentAbnormalRun: String? {
+        guard let previousRun else { return nil }
+        let started = Date(timeIntervalSince1970: previousRun.startedAt).formatted(date: .abbreviated, time: .shortened)
+        return "最近一次异常运行 · 启动于 \(started) · " + crashStatus.title
+    }
+}
+
 struct DiagnosticsSettingsView: View {
     let diagnostics: DiagnosticLog
     var body: some View {
@@ -78,8 +86,8 @@ struct DiagnosticsSettingsView: View {
             Button("导出诊断包…", action: diagnostics.chooseExport).buttonStyle(DockButtonStyle())
             TimelineView(.periodic(from: .now, by: 2)) { _ in
                 let status = diagnostics.status()
-                if status.previousRun != nil {
-                    Text("上次未正常结束 · " + status.crashStatus.title).font(.caption).foregroundStyle(DockTheme.secondary)
+                if let summary = status.recentAbnormalRun {
+                    Text(summary).font(.caption).foregroundStyle(DockTheme.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if status.writeError { Text("诊断日志写入失败，请检查本机目录权限和剩余空间。已有记录仍可导出。")

@@ -8,6 +8,13 @@ final class SessionTerminalView: TerminalView {
     var onFocus: (() -> Void)?
     var onMount: (() -> Void)?
     private var focused = false
+    var findFieldFocused: Bool {
+        guard let field = window?.firstResponder as? NSTextView, field.isFieldEditor else { return false }
+        return field.isDescendant(of: self) || (field.delegate as? NSView)?.isDescendant(of: self) == true
+    }
+    func resignTerminalInput() {
+        if let window, window.firstResponder === self || findFieldFocused { window.makeFirstResponder(nil) }
+    }
     override func insertText(_ insertString: Any, replacementRange: NSRange) {
         guard !readOnly else { return }
         super.insertText(insertString, replacementRange: replacementRange)

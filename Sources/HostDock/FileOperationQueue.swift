@@ -33,6 +33,8 @@ final class FileOperationQueue: ObservableObject {
     }
     private var pending: [Pending] = []
     private var worker: Task<Void, Never>?
+    private var removedCount = 0
+    private var removedNames: [String] = []
     private(set) var activeID: UUID?
     var changed: (() -> Void)?
     var finished: (() -> Void)?
@@ -60,9 +62,18 @@ final class FileOperationQueue: ObservableObject {
         if let progress { jobs[index].progress = progress }
     }
 
+    // 递归删除可能涉及大量文件，只保留有限的回执摘要供失败时核对。
+    func recordRemoval(_ path: String) {
+        guard activeID != nil else { return }
+        removedCount += 1
+        if removedNames.count < 12 { removedNames.append(URL(fileURLWithPath: path).lastPathComponent) }
+    }
+
     private func startNext() {
         guard worker == nil, !paused, !pending.isEmpty else { changed?(); return }
         let next = pending.removeFirst()
+        removedCount = 0
+        removedNames.removeAll()
         activeID = next.id
         if let index = jobs.firstIndex(where: { $0.id == next.id }) { jobs[index].started = Date(); jobs[index].state = .running }
         changed?()
@@ -89,6 +100,10 @@ final class FileOperationQueue: ObservableObject {
                     jobs[index].state = failure is CancellationError ? .cancelled : .failed
                     jobs[index].detail = failure.localizedDescription
                 } else { jobs[index].state = .succeeded }
+                if failure != nil && removedCount > 0 {
+                    let names = removedNames.joined(separator: "、") + (removedCount > removedNames.count ? "…" : "")
+                    jobs[index].detail += "\n已移除 \(removedCount) 项：\(names)"
+                }
                 jobs[index].ended = Date()
             }
             worker = nil; activeID = nil

@@ -18,7 +18,7 @@ struct AutomationRecordView: View {
                 }
                 Spacer(minLength: 4)
                 Label("AI · 只读", systemImage: "eye").font(.system(size: 11)).foregroundStyle(DockTheme.accent)
-                if let session {
+                if record.active, let session, session.connected || session.connecting {
                     Button("结束并保护") { Task { await app.automation.protectAndStop(session.id) } }
                         .buttonStyle(DockButtonStyle()).disabled(session.disconnecting || automation.endingServers.contains(record.header.serverKey))
                         .help("停止此服务器的全部 AI 连接并保护 5 分钟，人工连接继续运行")

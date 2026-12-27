@@ -57,7 +57,7 @@ private struct HostDockCommands: Commands {
                 item.tag = 1
                 NSApp.sendAction(#selector(NSTextView.performFindPanelAction(_:)), to: nil, from: item)
             }.keyboardShortcut("f", modifiers: .command)
-                .disabled(editors.focused == nil && model.selectedRecord == nil && model.selectedSession?.showTerminal != true)
+                .disabled(editors.focused == nil && model.selectedRecord == nil && model.visibleWorkspaceMode != .terminal)
         }
         CommandMenu("连接") {
             Button("重新连接当前标签") { if let session = model.selectedSession { model.reconnect(session) } }
@@ -68,7 +68,7 @@ private struct HostDockCommands: Commands {
             Button("断开当前连接，保留会话") { model.selectedSession?.disconnect() }
                 .disabled(model.selectedSession?.connected != true || model.selectedSession?.disconnecting == true)
             Divider()
-            Button(model.selectedSession?.showTerminal == true ? "切换到文件传输" : "切换到终端") { model.selectedSession?.toggleTerminal() }
+            Button(model.visibleWorkspaceMode == .files ? "切换到终端" : "切换到文件传输", action: model.toggleWorkspaceMode)
                 .keyboardShortcut("t", modifiers: [.command, .shift]).disabled(model.selectedSession?.connected != true)
         }
         CommandGroup(replacing: .help) {
@@ -156,7 +156,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !terminating else { return .terminateCancel }
         terminating = true
         Task {
-            if model.hasTransfers || model.automation.activeCount > 0 || RemoteEditors.shared.hasUnuploadedEdits {
+            if model.hasTransfers || model.automation.activeCount > 0 || model.editors.hasUnuploadedEdits {
                 let alert = NSAlert()
                 alert.messageText = "仍有传输、AI 请求或未上传的编辑内容"
                 alert.informativeText = "退出将保留本机编辑草稿，取消人工与 AI 后台任务，关闭全部连接并清理临时文件，已完成的项目保留。"
@@ -173,8 +173,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
             do {
-                try RemoteEditors.shared.persistDraftsForQuit()
-                try await model.automationRecords.flush()
+                try await model.editors.prepareForQuit { try await model.automationRecords.flush() }
             }
             catch {
                 terminating = false
@@ -194,10 +193,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 alert.addButton(withTitle: "保留软件，重试保存"); alert.addButton(withTitle: "放弃并退出")
                 let response = if let window = sender.keyWindow { await alert.beginSheetModal(for: window) } else { alert.runModal() }
                 if response != .alertSecondButtonReturn {
+                    model.editors.cancelQuit()
                     model.cancelShutdown(); terminating = false; sender.reply(toApplicationShouldTerminate: false); return
                 }
             }
-            RemoteEditors.shared.closeAll()
+            model.editors.closeAll()
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater

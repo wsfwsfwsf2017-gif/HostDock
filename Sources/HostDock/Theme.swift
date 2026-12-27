@@ -43,6 +43,7 @@ enum DockTheme {
     static let surfaceNS = adaptive("surface", light: 0xFFFFFF, dark: 0x26292E)
     static let textNS = adaptive("text", light: 0x18283B, dark: 0xD8DDE5)
     static let secondaryNS = adaptive("secondary", light: 0x566C85, dark: 0xA5ADB9)
+    static let warningTextNS = adaptive("warningText", light: 0x88450B, dark: 0xF3BC7D)
     static let accentNS = adaptive("accent", light: 0x087F9C, dark: 0x8AB4E8)
     static let borderNS = adaptive("border", light: 0xDDE5EF, dark: 0x3A4048)
     static let onAccent = Color(nsColor: adaptive("onAccent", light: 0xFFFFFF, dark: 0x17212F))

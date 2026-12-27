@@ -5,13 +5,13 @@ import SwiftUI
 @MainActor
 func focusWorkspaceSession(_ app: AppModel, id: UUID) {
     func focus() -> Bool {
-        guard !app.connectionPickerPresented, !app.closingTabs, app.selectedSessionID == id, let session = app.selectedSession, session.connected,
-              app.workspace.slots.prefix(app.workspace.layout.rawValue).contains(id),
-              app.workspace.expandedSessionID == nil || app.workspace.expandedSessionID == id,
+        guard !app.connectionPickerPresented, !app.closingTabs, !app.shuttingDown,
+              app.selectedSessionID == id, app.visibleWorkspaceMode == .terminal,
+              let session = app.selectedSession, session.connected, session.terminalReady,
               let window = session.terminal.view.window else { return false }
-        let files = session.workspaceMode == .files && (app.workspace.layout == .single || app.workspace.expandedSessionID == id)
-        window.makeFirstResponder(files ? nil : session.terminal.view)
-        return true
+        let terminal = session.terminal.view
+        if window.firstResponder === terminal || terminal.findFieldFocused { return true }
+        return window.makeFirstResponder(terminal)
     }
     if !focus() { DispatchQueue.main.async { _ = focus() } }
 }
@@ -28,7 +28,8 @@ struct WorkspaceView: View {
         return Set(app.workspace.slots.prefix(app.workspace.layout.rawValue).compactMap { $0 })
     }
     private var focusTarget: UUID? {
-        !app.connectionPickerPresented && app.selectedSession?.connected == true ? app.selectedSessionID : nil
+        !app.connectionPickerPresented && app.visibleWorkspaceMode == .terminal
+            && app.selectedSession?.terminalReady == true ? app.selectedSessionID : nil
     }
 
     var body: some View {
@@ -65,17 +66,18 @@ struct WorkspaceView: View {
             for session in app.sessions { session.setVisible(ids.contains(session.id)) }
         }
         .onChange(of: focusTarget) { _, id in
-            if let id {
-                let otherFocused = app.sessions.contains { session in
-                    session.id != id && visibleIDs.contains(session.id) && session.terminal.view.window?.firstResponder === session.terminal.view
-                }
-                if !otherFocused { focusWorkspaceSession(app, id: id) }
-            }
-            else if !app.connectionPickerPresented {
-                for session in app.sessions {
-                    if let window = session.terminal.view.window, window.firstResponder === session.terminal.view { window.makeFirstResponder(nil) }
-                }
-            }
+            if let id { focusWorkspaceSession(app, id: id) }
+            else if !app.connectionPickerPresented { app.selectedSession?.terminal.view.resignTerminalInput() }
+        }
+    }
+}
+
+extension ConnectionCatalog {
+    // 显示和筛选必须使用同一条记录，历史中可能还留着改名前的别称。
+    func recentSidebarProfiles(matching search: String) -> [ConnectionProfile] {
+        recent.compactMap { item in
+            let row = profile(for: item.endpoint) ?? item.draft()
+            return search.isEmpty || "\(row.name) \(row.displaySubtitle)".localizedStandardContains(search) ? row : nil
         }
     }
 }
@@ -126,13 +128,12 @@ private struct ServerSidebar: View {
                     else if !catalog.profiles.contains(where: matches) { empty("没有匹配的服务器") }
                 }.listStyle(.plain).scrollContentBackground(.hidden)
             } else {
+                let rows = catalog.recentSidebarProfiles(matching: search)
                 ScrollView {
                     LazyVStack(spacing: 5) {
-                        ForEach(catalog.recent.filter { matches($0.draft()) }) { recent in
-                            serverRow(catalog.profile(for: recent.endpoint) ?? recent.draft())
-                        }
+                        ForEach(rows, id: \.endpoint.identity) { serverRow($0) }
                         if catalog.recent.isEmpty { empty("暂无最近访问") }
-                        else if !catalog.recent.contains(where: { matches($0.draft()) }) { empty("没有匹配的服务器") }
+                        else if rows.isEmpty { empty("没有匹配的服务器") }
                     }.padding(.horizontal, 10).padding(.bottom, 12)
                 }
             }
@@ -155,8 +156,7 @@ private struct ServerSidebar: View {
     private func movableRows(_ profiles: [ConnectionProfile]) -> some View {
         ForEach(profiles) { profile in
             HStack(spacing: 0) {
-                serverRow(profile)
-                // 让列表接收手柄上的鼠标事件，避免连接按钮拦截拖动。
+                serverRow(profile, movable: true)
                 Image(systemName: "line.3.horizontal")
                     .font(.system(size: 11)).foregroundStyle(DockTheme.secondary)
                     .frame(width: 24, height: 36).accessibilityHidden(true).allowsHitTesting(false)
@@ -176,16 +176,28 @@ private struct ServerSidebar: View {
         Text(message).font(.system(size: 12)).foregroundStyle(DockTheme.secondary).padding(.vertical, 22)
     }
 
-    private func serverRow(_ profile: ConnectionProfile) -> some View {
+    private func serverRow(_ profile: ConnectionProfile, movable: Bool = false) -> some View {
         let opened = app.sessions.filter { $0.profile.id == profile.id || $0.profile.endpoint == profile.endpoint }
-        return Button { open(profile) } label: {
-            HStack(spacing: 6) {
-                SidebarLabel(name: profile.name, address: profile.displaySubtitle, symbol: "server.rack")
-                Spacer(minLength: 0)
-                if !opened.isEmpty { Circle().fill(opened.contains(where: \.needsAttention) ? Color.orange : opened.contains(where: \.connectionIndicatorHealthy) ? Color.green : DockTheme.secondary).frame(width: 5, height: 5) }
-            }.padding(11).frame(maxWidth: .infinity, alignment: .leading)
-                .background(opened.contains { $0.id == app.selectedSessionID } ? DockTheme.accent.opacity(0.14) : Color.clear, in: RoundedRectangle(cornerRadius: 8))
-        }.buttonStyle(.plain).modifier(DockHoverCursor())
+        let label = HStack(spacing: 6) {
+            SidebarLabel(name: profile.name, address: profile.displaySubtitle, symbol: "server.rack")
+            Spacer(minLength: 0)
+            if !opened.isEmpty { Circle().fill(opened.contains(where: \.needsAttention) ? Color.orange : opened.contains(where: \.connectionIndicatorHealthy) ? Color.green : DockTheme.secondary).frame(width: 5, height: 5) }
+        }.padding(11).frame(maxWidth: .infinity, alignment: .leading)
+            .background(opened.contains { $0.id == app.selectedSessionID } ? DockTheme.accent.opacity(0.14) : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+        return Group {
+            if movable {
+                // 原生 List 需要接收拖动起点。仅在轻点完成时打开，避免按钮跟踪按下后截走拖动。
+                label.contentShape(Rectangle()).onTapGesture { open(profile) }
+                    .focusable()
+                    .onKeyPress(keys: [.return, .space], phases: .down) { _ in open(profile); return .handled }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("\(profile.name)，\(profile.displaySubtitle)")
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityAction { open(profile) }
+            } else {
+                Button { open(profile) } label: { label }.buttonStyle(.plain)
+            }
+        }.modifier(DockHoverCursor())
             .contextMenu {
                 Button("打开连接") { open(profile) }
                 Button("复制服务器 IP") {
@@ -392,10 +404,7 @@ private struct SplitPaneHeader: View {
                 Text(session.profile.displaySubtitle).font(.system(size: 10, design: .monospaced)).foregroundStyle(DockTheme.secondary).lineLimit(1)
             }.help(session.profile.name + "\n" + session.profile.displaySubtitle)
             Spacer(minLength: 0)
-            Button {
-                app.focusPane(index)
-                app.workspace.expandedSessionID = session.id
-            } label: { Label("文件", systemImage: "folder").font(.system(size: 12)) }
+            Button { app.openWorkspaceFiles(session) } label: { Label("文件", systemImage: "folder").font(.system(size: 12)) }
                 .buttonStyle(.plain).padding(8).background(DockTheme.background, in: RoundedRectangle(cornerRadius: 6))
                 .help("放大此区域，打开完整文件工作区").disabled(!session.connected)
             Button { app.removeFromSplit(index) } label: {

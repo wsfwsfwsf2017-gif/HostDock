@@ -36,21 +36,47 @@ public enum FileOperations {
         } catch { try? await reader.close(); throw error }
     }
 
+    /// 核对确认时的快照。不能用现在的文件类型决定是否递归。
+    public static func validateRemoval(_ entry: FileEntry, in store: any FileStore) async throws {
+        try Task.checkCancellation()
+        let parent = FilePath.parent(entry.path)
+        guard entry.path != "/", entry.kind != .other, try FilePath.normalize(entry.path) == entry.path,
+              try await store.canonicalDirectory(at: parent) == parent,
+              let current = try await store.metadata(at: entry.path),
+              current.path == entry.path, current.kind == entry.kind,
+              entry.kind != .file || current.size == entry.size,
+              entry.modified == nil || current.modified == entry.modified else {
+            throw HostDockError("删除对象已变化或无法核对，已停止。请刷新后重新选择：\(entry.path)")
+        }
+        try Task.checkCancellation()
+    }
+
     public static func remove(_ entries: [FileEntry], in store: any FileStore,
                               onProgress: @Sendable (String, Bool) async -> Void = { _, _ in }) async throws {
-        for selected in FilePath.topLevelSelection(entries) {
+        let selected = FilePath.topLevelSelection(entries)
+        if selected.count > 1 {
+            for entry in selected { try await validateRemoval(entry, in: store) }
+        }
+        try await removeVerified(selected, in: store, onProgress: onProgress)
+    }
+
+    private static func removeVerified(_ entries: [FileEntry], in store: any FileStore,
+                                       onProgress: @Sendable (String, Bool) async -> Void) async throws {
+        for entry in entries {
             try Task.checkCancellation()
-            guard selected.path != "/", let entry = try await store.metadata(at: selected.path) else {
-                throw HostDockError("不能删除根目录或不存在的项目。")
-            }
             await onProgress(entry.path, false)
+            try await validateRemoval(entry, in: store)
             if entry.kind == .directory {
                 guard try await store.canonicalDirectory(at: entry.path) == entry.path else { throw HostDockError("目录已指向其他路径，已停止删除。") }
                 let children = try await store.list(at: entry.path)
                 for child in children {
                     guard try FilePath.join(entry.path, name: child.name) == child.path else { throw HostDockError("子路径非法，已停止删除。") }
                 }
-                try await remove(children, in: store, onProgress: onProgress)
+                try await removeVerified(children, in: store, onProgress: onProgress)
+                try Task.checkCancellation()
+                guard try await store.canonicalDirectory(at: entry.path) == entry.path else {
+                    throw HostDockError("目录已指向其他路径，已停止删除。")
+                }
                 try await store.removeEmptyDirectory(at: entry.path)
             } else if entry.kind == .file || entry.kind == .symbolicLink {
                 try await store.removeFile(at: entry.path)

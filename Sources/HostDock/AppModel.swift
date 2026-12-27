@@ -40,6 +40,11 @@ final class AppModel: ObservableObject {
     var allSessions: [SessionModel] { sessions + backgroundSessions }
     @Published var workspace = WorkspaceArrangement()
     @Published var selectedSessionID: UUID? {
+        willSet {
+            guard newValue != selectedSessionID, let previous = selectedSession else { return }
+            // 在 SwiftUI 的视图切换前立即解除旧终端输入，空格、只读页和连接中也适用。
+            previous.terminal.view.resignTerminalInput()
+        }
         didSet {
             if let id = selectedSessionID, let index = workspace.slots.prefix(workspace.layout.rawValue).firstIndex(of: id) { workspace.focus(index) }
         }
@@ -224,6 +229,30 @@ final class AppModel: ObservableObject {
         selectedSessionID = workspace.slots[workspace.activeSlot]
     }
 
+    // 分屏中的小格只呈现终端。保留完整工作区的上次模式，但菜单和焦点要与当前画面一致。
+    var visibleWorkspaceMode: WorkspaceMode? {
+        guard let session = selectedSession, workspace.slots[workspace.activeSlot] == session.id,
+              session.connected || !session.remote.path.isEmpty else { return nil }
+        if let expanded = workspace.expandedSessionID, expanded != session.id { return nil }
+        return workspace.layout != .single && workspace.expandedSessionID == nil ? .terminal : session.workspaceMode
+    }
+
+    func openWorkspaceFiles(_ session: SessionModel) {
+        guard session.connected, let index = workspace.slots.prefix(workspace.layout.rawValue).firstIndex(of: session.id) else { return }
+        if workspace.layout != .single {
+            workspace.expandedSessionID = session.id
+            focusPane(index)
+        }
+        session.terminal.view.resignTerminalInput()
+        session.setWorkspaceMode(.files)
+    }
+
+    func toggleWorkspaceMode() {
+        guard let session = selectedSession, session.connected, let mode = visibleWorkspaceMode else { return }
+        if mode == .terminal { openWorkspaceFiles(session) }
+        else { session.setWorkspaceMode(.terminal) }
+    }
+
     func selectTab(_ id: UUID) {
         guard workspaceTabIDs.contains(id) else { return }
         diagnostics.record(.tabSelected, id: id, layout: workspace.layout.rawValue, tabs: workspaceTabIDs.count, critical: true)
@@ -236,6 +265,9 @@ final class AppModel: ObservableObject {
         diagnostics.record(.paneFocused, id: workspace.slots[index], layout: workspace.layout.rawValue, count: index)
         workspace.focus(index)
         selectedSessionID = workspace.slots[index]
+        if workspace.layout != .single, workspace.expandedSessionID == nil, let session = selectedSession {
+            focusWorkspaceSession(self, id: session.id)
+        }
     }
 
     func removeFromSplit(_ index: Int) {
@@ -278,12 +310,12 @@ final class AppModel: ObservableObject {
             recordTabs.append(record); workspaceTabIDs.append(record.id)
             diagnostics.record(.recordTabCreated, id: record.id, relatedID: trace?.id, tabs: workspaceTabIDs.count, critical: true)
         }
-        selectTab(record.id)
         if let window = NSApp.keyWindow, sessions.contains(where: { window.firstResponder === $0.terminal.view }) {
             trace?.mark(.recordFocusResetStarted, focusWindow: trace?.focusTarget(window))
             let accepted = window.makeFirstResponder(nil)
             trace?.mark(.recordFocusResetFinished, focusAccepted: accepted)
         }
+        selectTab(record.id)
         Task { [weak self] in
             guard let self, self.recordTabs.contains(where: { $0.id == record.id }) else { return }
             await self.automationRecords.open(record)
@@ -563,10 +595,30 @@ final class AppModel: ObservableObject {
     func removeProfile(_ profile: ConnectionProfile) async throws {
         guard !updatingRecords, !shuttingDown, !isActive(profile) else { throw HostDockError("请先断开这台服务器，再删除记录。") }
         guard catalog.loadError == nil else { throw HostDockError("原连接记录读取失败，已停止删除。") }
+        let account = profile.credentialAccount
+        guard catalog.profiles.contains(where: { $0.id == profile.id && $0.credentialAccount == account }) else {
+            throw HostDockError("连接资料已变化，请重新选择要删除的服务器。")
+        }
         updatingRecords = true
         defer { updatingRecords = false }
-        try await credentials.remove(account: profile.credentialAccount)
-        try catalog.remove(profile)
+        let previous = try await credentials.read(account: account)
+        do {
+            if previous != nil { try await credentials.remove(account: account) }
+            try catalog.remove(profile)
+        } catch {
+            let deletionError = error
+            do {
+                if let previous, try await credentials.read(account: account) == nil {
+                    try await credentials.save(previous, account: account)
+                }
+                guard try await credentials.read(account: account) == previous else { throw deletionError }
+            } catch {
+                await refreshSavedConnections()
+                throw HostDockError("删除未完成，原连接记录已保留，无法确认认证已恢复。请检查本机密码库并重新验证认证。")
+            }
+            await refreshSavedConnections()
+            throw deletionError
+        }
         await refreshSavedConnections()
         for session in allSessions.filter({ $0.profile.id == profile.id }) { await closeSession(session) }
         if pickerSelection == .saved(profile.id) { pickerSelection = .saved(catalog.profiles.first?.id) }
