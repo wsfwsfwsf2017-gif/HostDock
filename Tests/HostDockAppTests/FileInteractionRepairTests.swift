@@ -141,10 +141,17 @@ struct FileInteractionRepairTests {
             tree.selectRowIndexes([0], byExtendingSelection: false)
             #expect(target.selection == [folder.path])
             let actions = FileActions(session: session, remote: remote)
+            let gate = TestGate()
+            let prepareRead = target.prepareRead
+            target.prepareRead = {
+                try await gate.wait()
+                return try await prepareRead?() ?? false
+            }
             for suffix in paths {
                 let entry = try #require(await store.metadata(at: target.path + suffix))
                 try actions.putClipboard([entry], cut: false)
                 let count = session.fileQueue.jobs.count
+                let remoteRevision = session.remote.revision
                 if suffix == paths.first {
                     let validation = try #require(tree as? NSMenuItemValidation)
                     let paste = NSMenuItem(title: "粘贴", action: NSSelectorFromString("paste:"), keyEquivalent: "v")
@@ -161,8 +168,22 @@ struct FileInteractionRepairTests {
                 try await waitUntil { session.fileQueue.jobs.count > count }
                 try await waitUntil { !session.transferring }
                 #expect(session.fileQueue.jobs.last?.state == .succeeded)
+                if suffix == paths.first {
+                    try await waitUntil { target.loading }
+                    #expect(!actions.canPaste)
+                    let menu = actions.menu(entries: target.selectedEntries, directory: target.path, window: nil)
+                    #expect(menu.items.first { $0.title == "粘贴" }?.isEnabled == false)
+                    await gate.open()
+                }
+                // 任务先完成，随后才会依次刷新本机和远端。等本轮刷新发布后再操作下一侧。
+                try await waitUntil {
+                    session.remote.revision > remoteRevision && session.local.directoryReady && session.remote.directoryReady
+                }
+                #expect(target.selection == [folder.path])
+                #expect(actions.canPaste)
                 #expect(target.error == nil)
                 #expect(FileManager.default.fileExists(atPath: folder.path + suffix))
+                #expect(try Data(contentsOf: URL(fileURLWithPath: folder.path + suffix)) == Data("copy".utf8))
             }
         }
         await app.shutdown()
